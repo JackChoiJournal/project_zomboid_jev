@@ -59,7 +59,10 @@ local DIRS = { 'E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE' }
 local function compass(dx, dy)
     if dx == 0 and dy == 0 then return 'N' end
     local angle = math.atan2(dy, dx) -- 0 = east, +pi/2 = south (y grows south)
-    local idx = math.floor((angle / (2 * math.pi)) * 8 + 0.5) % 8
+    local idx = math.floor((angle / (2 * math.pi)) * 8 + 0.5)
+    -- Not idx % 8: Kahlua's % keeps the sign of the dividend (Java), so north-side angles
+    -- (negative) would give a negative index and no direction.
+    idx = idx - math.floor(idx / 8) * 8
     return DIRS[idx + 1]
 end
 State.compass = compass
