@@ -1,0 +1,208 @@
+-- Builds the state table that JevPlays writes to Zomboid/Lua/JevPlays/state.json.
+-- Every section is read inside pcall so one broken API call does not stop the rest.
+-- Checked against the Build 42 game Lua (CharacterStat, FluidCategory, getFileWriter).
+
+local Json = require('JevPlays/Json')
+
+local State = {}
+
+local THREAT_RADIUS = 20
+local NEAREST_COUNT = 5
+local CONTAINER_RADIUS = 8
+
+-- Containers the loot skill has finished, keyed by "x,y,z,index". Filled from M2 on.
+State.lootedContainers = State.lootedContainers or {}
+
+-- Last error per section, so the log is not spammed every second.
+local lastErrors = {}
+
+local function clamp01(v)
+    if v == nil or v ~= v then return 0 end
+    if v < 0 then return 0 end
+    if v > 1 then return 1 end
+    return v
+end
+
+local function section(name, fn, fallback)
+    local ok, result = pcall(fn)
+    if ok then
+        lastErrors[name] = nil
+        return result
+    end
+    local msg = tostring(result)
+    if lastErrors[name] ~= msg then
+        lastErrors[name] = msg
+        print('[JevPlays] state section "' .. name .. '" failed: ' .. msg)
+    end
+    return fallback
+end
+
+-- B42 stats are read with stats:get(CharacterStat.X). Normalise with the stat's own min/max.
+local function stat(stats, enum)
+    local v = stats:get(enum)
+    local ok, minV = pcall(function() return enum:getMinimumValue() end)
+    local ok2, maxV = pcall(function() return enum:getMaximumValue() end)
+    if ok and ok2 and minV and maxV and maxV > minV then
+        return clamp01((v - minV) / (maxV - minV))
+    end
+    return clamp01(v)
+end
+
+-- World coordinates: north is -y, east is +x.
+local DIRS = { 'E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE' }
+local function compass(dx, dy)
+    if dx == 0 and dy == 0 then return 'N' end
+    local angle = math.atan2(dy, dx) -- 0 = east, +pi/2 = south (y grows south)
+    local idx = math.floor((angle / (2 * math.pi)) * 8 + 0.5) % 8
+    return DIRS[idx + 1]
+end
+State.compass = compass
+
+local function readPlayer(player)
+    local stats = player:getStats()
+    local bd = player:getBodyDamage()
+    local injured, bitten = false, false
+    local parts = bd:getBodyParts()
+    for i = 0, parts:size() - 1 do
+        local part = parts:get(i)
+        if part:HasInjury() then injured = true end
+        if part:bitten() then bitten = true end
+    end
+    local sq = player:getCurrentSquare()
+    return {
+        health = clamp01(bd:getHealth() / 100),
+        hunger = stat(stats, CharacterStat.HUNGER),
+        thirst = stat(stats, CharacterStat.THIRST),
+        fatigue = stat(stats, CharacterStat.FATIGUE),
+        panic = stat(stats, CharacterStat.PANIC),
+        injured = injured,
+        bitten = bitten,
+        x = math.floor(player:getX()),
+        y = math.floor(player:getY()),
+        z = math.floor(player:getZ()),
+        indoors = sq ~= nil and not sq:isOutside(),
+    }
+end
+
+local function readThreats(player)
+    local px, py, pz = player:getX(), player:getY(), player:getZ()
+    local found = {}
+    local zombies = getCell():getZombieList()
+    for i = 0, zombies:size() - 1 do
+        local z = zombies:get(i)
+        if z and not z:isDead() and math.abs(z:getZ() - pz) < 1 then
+            local dx, dy = z:getX() - px, z:getY() - py
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if dist <= THREAT_RADIUS then
+                found[#found + 1] = { dist = dist, dx = dx, dy = dy }
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.dist < b.dist end)
+    local nearest = Json.array()
+    for i = 1, math.min(NEAREST_COUNT, #found) do
+        local f = found[i]
+        nearest[i] = { dist = math.floor(f.dist * 10 + 0.5) / 10, dir = compass(f.dx, f.dy) }
+    end
+    return { countWithin20 = #found, nearest = nearest }
+end
+
+local function isDrink(item)
+    if item:IsFood() and item:getThirstChange() < 0 and item:getHungChange() == 0 then
+        return true
+    end
+    local fc = item:getFluidContainer()
+    if fc and not fc:isEmpty() then
+        local fluid = fc:getPrimaryFluid()
+        if fluid and fluid:isCategory(FluidCategory.Beverage) then
+            return true
+        end
+    end
+    return false
+end
+
+local function isFood(item)
+    return item:IsFood() and item:getHungChange() < 0
+end
+
+local function countItems(container, counts, depth)
+    if depth > 4 then return end
+    local items = container:getItems()
+    for i = 0, items:size() - 1 do
+        local item = items:get(i)
+        local okDrink, drink = pcall(isDrink, item)
+        if okDrink and drink then
+            counts.drinks = counts.drinks + 1
+        else
+            local okFood, food = pcall(isFood, item)
+            if okFood and food then counts.food = counts.food + 1 end
+        end
+        if instanceof(item, 'InventoryContainer') then
+            countItems(item:getInventory(), counts, depth + 1)
+        end
+    end
+end
+
+local function readInventory(player)
+    local counts = { food = 0, drinks = 0 }
+    countItems(player:getInventory(), counts, 0)
+    local weapon, condition = nil, nil
+    local held = player:getPrimaryHandItem()
+    if held and instanceof(held, 'HandWeapon') then
+        weapon = held:getDisplayName()
+        local maxC = held:getConditionMax()
+        condition = (maxC and maxC > 0) and clamp01(held:getCondition() / maxC) or 0
+    end
+    return { food = counts.food, drinks = counts.drinks, weapon = weapon, weaponCondition = condition }
+end
+
+local function countContainers(player)
+    local cell = getCell()
+    local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
+    local n = 0
+    for x = px - CONTAINER_RADIUS, px + CONTAINER_RADIUS do
+        for y = py - CONTAINER_RADIUS, py + CONTAINER_RADIUS do
+            local sq = cell:getGridSquare(x, y, pz)
+            if sq then
+                local objects = sq:getObjects()
+                for i = 0, objects:size() - 1 do
+                    local obj = objects:get(i)
+                    local cc = obj:getContainerCount()
+                    for c = 0, cc - 1 do
+                        local container = obj:getContainerByIndex(c)
+                        local key = x .. ',' .. y .. ',' .. pz .. ',' .. i .. ',' .. c
+                        if container and not State.lootedContainers[key]
+                            and (not container:isExplored() or container:getItems():size() > 0) then
+                            n = n + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return n
+end
+
+local function readWorld(player)
+    local gt = getGameTime()
+    return {
+        hour = gt:getHour(),
+        isNight = gt:isNight(),
+        unlootedContainersNearby = section('containers', function() return countContainers(player) end, 0),
+    }
+end
+
+-- seq and ts are filled in by the caller.
+function State.build(player, skill)
+    return {
+        player = section('player', function() return readPlayer(player) end, {}),
+        threats = section('threats', function() return readThreats(player) end,
+            { countWithin20 = 0, nearest = Json.array() }),
+        inventory = section('inventory', function() return readInventory(player) end,
+            { food = 0, drinks = 0 }),
+        world = section('world', function() return readWorld(player) end, {}),
+        skill = skill,
+    }
+end
+
+return State
