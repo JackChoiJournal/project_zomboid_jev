@@ -1,0 +1,77 @@
+import { z } from 'zod';
+
+const unit = z.number().min(0).max(1);
+
+export const DIRECTIONS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
+
+// Mirrors what mod/JevPlays/.../State.lua writes. Lua drops keys whose value is nil,
+// so fields that can be nil in Lua (weapon, weaponCondition) are optional here.
+export const StateSchema = z.object({
+  seq: z.number().int().positive(),
+  ts: z.number(),
+  player: z.object({
+    health: unit,
+    hunger: unit,
+    thirst: unit,
+    fatigue: unit,
+    panic: unit,
+    injured: z.boolean(),
+    bitten: z.boolean(),
+    x: z.number(),
+    y: z.number(),
+    z: z.number(),
+    indoors: z.boolean(),
+  }),
+  threats: z.object({
+    countWithin20: z.number().int().nonnegative(),
+    nearest: z.array(z.object({ dist: z.number().nonnegative(), dir: z.enum(DIRECTIONS) })),
+  }),
+  inventory: z.object({
+    food: z.number().int().nonnegative(),
+    drinks: z.number().int().nonnegative(),
+    weapon: z.string().nullish(),
+    weaponCondition: unit.nullish(),
+  }),
+  world: z.object({
+    hour: z.number().int().min(0).max(23),
+    isNight: z.boolean(),
+    unlootedContainersNearby: z.number().int().nonnegative(),
+  }),
+  skill: z.object({
+    name: z.enum(['flee', 'fight', 'loot', 'eat', 'wait', 'travel']),
+    status: z.enum(['running', 'done', 'failed']),
+    elapsedSec: z.number().nonnegative(),
+  }),
+});
+
+export type GameState = z.infer<typeof StateSchema>;
+
+export type ReadResult =
+  | { kind: 'ok'; state: GameState }
+  | { kind: 'empty' }
+  | { kind: 'parse-error'; message: string }
+  | { kind: 'invalid'; message: string }
+  | { kind: 'same-seq'; seq: number };
+
+/**
+ * Turn the raw text of state.json into a state, or say why it was skipped.
+ * The Lua side cannot write atomically, so a half-written file is normal and is skipped.
+ * Only an unchanged seq is skipped: a lower seq means the game was restarted.
+ */
+export function parseState(text: string, lastSeq: number | null): ReadResult {
+  if (text.trim() === '') return { kind: 'empty' };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    return { kind: 'parse-error', message: (err as Error).message };
+  }
+  const result = StateSchema.safeParse(raw);
+  if (!result.success) {
+    return { kind: 'invalid', message: z.prettifyError(result.error) };
+  }
+  if (lastSeq !== null && result.data.seq === lastSeq) {
+    return { kind: 'same-seq', seq: lastSeq };
+  }
+  return { kind: 'ok', state: result.data };
+}

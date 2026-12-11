@@ -1,0 +1,4 @@
+name=Jev Plays
+id=JevPlays
+description=Exports the player's state to Zomboid/Lua/JevPlays/state.json once per second for the jev-zomboid-bridge.
+versionMin=42.0
