@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { ConfigError, loadConfig } from './config.js';
 import { describeSkillChange, formatState } from './format.js';
+import { newScenarioLines } from './scenario.js';
 import { describeTestkitChange } from './testkit.js';
 import { watchState } from './watcher.js';
 
@@ -24,6 +25,7 @@ function main() {
   let skipsInARow = 0;
   let lastSkill: Parameters<typeof describeSkillChange>[0] = null;
   let lastTestkit: Parameters<typeof describeTestkitChange>[0] = null;
+  let lastScenario: Parameters<typeof newScenarioLines>[0] = null;
   const watcher = watchState({
     file: config.stateFile,
     usePolling: config.usePolling,
@@ -36,6 +38,8 @@ function main() {
       const testkit = describeTestkitChange(lastTestkit, state.testkit);
       if (testkit) console.log(testkit);
       lastTestkit = state.testkit;
+      for (const line of newScenarioLines(lastScenario, state.scenario)) console.log(line);
+      lastScenario = state.scenario;
       console.log(formatState(state));
     },
     onSkip: (result) => {

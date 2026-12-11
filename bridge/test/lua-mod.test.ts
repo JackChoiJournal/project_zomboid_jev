@@ -296,7 +296,9 @@ function runLua(body: string): unknown {
 describe('mod Lua files', () => {
   it('all compile', () => {
     const files = readdirSync(modDir).filter((f) => f.endsWith('.lua'));
-    expect(files).toEqual(expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'Skills.lua', 'State.lua', 'TestKit.lua']));
+    expect(files).toEqual(
+      expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'Scenario.lua', 'Skills.lua', 'State.lua', 'TestKit.lua']),
+    );
     for (const f of files) {
       const L = lauxlib.luaL_newstate();
       const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(path.join(modDir, f), 'utf8')));
@@ -1571,5 +1573,222 @@ describe('TestKit.lua (test only)', () => {
     expect(JSON.parse(out.state)).toEqual({ seq: 6, result: 'melee added Base.BaseballBat' });
     // The kit is not a skill: the running skill (wait) is left alone.
     expect(JSON.parse(out.skill)).toMatchObject({ name: 'wait', status: 'running' });
+  });
+});
+
+// TEST ONLY scenarios (tsk_14): the game's spawn and removal calls, reduced to the ZOMBIES list.
+const SCENARIO_WORLD = String.raw`
+  SPAWNED = {}
+  addZombiesInOutfit = function(x, y, z, n, outfit, female, crawler, fallOnFront, fakeDead, knocked)
+    local zed = ZOMBIE(x + 0.5, y + 0.5)
+    zed.__class = 'IsoZombie'
+    zed.crawling = crawler
+    zed.down = knocked or crawler
+    zed.modData = {}
+    function zed:getModData() return self.modData end
+    function zed:knockDown() self.down = true end
+    function zed:getHealth() return self.dead and 0 or 1 end
+    function zed:removeFromWorld() self.removed = true end
+    function zed:removeFromSquare()
+      for i, v in ipairs(ZOMBIES) do if v == self then table.remove(ZOMBIES, i); return end end
+    end
+    SPAWNED[#SPAWNED + 1] = { x = x, y = y, crawler = crawler, knocked = knocked }
+    return LIST({ zed })
+  end
+  GOD = false
+  function PLAYER:setGodMod(v) GOD = v end
+  function PLAYER:isGodMod() return GOD end
+  HEALED = 0
+  function PLAYER:getBodyDamage() return { RestoreToFullHealth = function() HEALED = HEALED + 1 end } end
+  function SCENARIO_LINES()
+    local out = {}
+    for _, l in ipairs(LOG) do if string.find(l, '[JevPlays] scenario ', 1, true) and string.find(l, ': ', 1, true)
+      and (string.find(l, 'PASS', 1, true) or string.find(l, 'FAIL', 1, true) or string.find(l, 'SKIP', 1, true)) then
+      out[#out + 1] = l end end
+    return out
+  end
+`;
+
+describe('Scenario.lua (test only)', () => {
+  it('parses scenario.txt like action.txt, and scenario is not a skill', () => {
+    expect(
+      runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local Action = require('JevPlays/Action')
+        local a = Scenario.parse('seq=9\\nname=downed-mixed\\n', nil)
+        local _, cut = Scenario.parse('seq=9\\nname=downed-', nil)
+        local _, bad = Scenario.parse('seq=9\\nname=rocket\\n', nil)
+        local _, stale = Scenario.parse('seq=9\\nname=all\\n', 9)
+        local _, asSkill = Action.parse('seq=9\\nskill=scenario\\n', nil)
+        local names = {}
+        for _, s in ipairs(Scenario.LIST) do names[#names + 1] = s.name end
+        return { a = a, cut = cut, bad = bad, stale = stale, asSkill = asSkill, names = names }
+      `),
+    ).toEqual({
+      a: { seq: 9, name: 'downed-mixed' },
+      cut: 'incomplete',
+      bad: 'incomplete',
+      stale: 'stale',
+      asSkill: 'incomplete',
+      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door'],
+    });
+  });
+
+  it('judges each scenario against what fight should do', () => {
+    const judge = (name: string, obs: string) =>
+      runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local ok, line = Scenario.judge('${name}', ${obs})
+        return { ok = ok, line = line }
+      `) as { ok: boolean; line: string };
+    const done = `status = 'done', reason = 'no zombie within 6', secs = 4, alive = {}`;
+    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 1, hits = { 'standing' } }`).ok).toBe(true);
+    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 0, hits = {} }`).line).toMatch(
+      /^FAIL \(shots went off but none hit; fight done after 4 s/,
+    );
+    expect(judge('melee-walk', `{ ${done}, kind = 'melee', walked = true, meleeHits = 2, hits = { 'standing', 'standing' } }`).ok).toBe(true);
+    expect(judge('melee-walk', `{ ${done}, kind = 'melee', walked = false, meleeHits = 2, hits = { 'standing' } }`).line).toMatch(
+      /^FAIL \(did not walk up to the zombie;/,
+    );
+    const noWeapon = `status = 'failed', reason = 'no usable weapon (firearm: out of ammo; melee: no melee weapon)', secs = 0, hits = {}, alive = { standing = true }`;
+    expect(judge('emptygun', `{ ${noWeapon} }`).ok).toBe(true);
+    expect(judge('emptygun', `{ ${done}, hits = {} }`).ok).toBe(false);
+    expect(judge('downed-mixed', `{ ${done}, hits = { 'standing', 'downed' } }`).ok).toBe(true);
+    expect(judge('downed-mixed', `{ ${done}, hits = { 'downed', 'standing' } }`).line).toMatch(
+      /^FAIL \(hit the zombie on the ground before the standing one;/,
+    );
+    expect(
+      judge('downed-mixed', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, hits = { 'standing', 'downed' }, alive = { downed = true } }`).line,
+    ).toMatch(/^FAIL \(expected done;.*alive: downed\)$/);
+    expect(judge('downed-only', `{ ${done}, hits = { 'downed' } }`).ok).toBe(true);
+    expect(judge('downed-only', `{ ${done}, hits = {} }`).ok).toBe(false);
+    expect(judge('crawler', `{ ${done}, hits = { 'crawler', 'standing' } }`).ok).toBe(true);
+    expect(judge('crawler', `{ ${done}, hits = { 'standing', 'crawler' } }`).line).toMatch(
+      /^FAIL \(hit the standing zombie before the nearer crawler;/,
+    );
+    expect(judge('stomp', `{ ${done}, stomps = 3, hits = {} }`).ok).toBe(true);
+    expect(judge('stomp', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, stomps = 0, hits = {}, alive = { downed = true } }`).line).toMatch(
+      /^FAIL \(never stomped;/,
+    );
+    const behind = `status = 'done', reason = 'no zombie within 6 that the player can see and reach (1 behind a wall, door or window)', secs = 0, alive = { standing = true }`;
+    expect(judge('door', `{ ${behind}, hits = {} }`).ok).toBe(true);
+    expect(judge('door', `{ ${behind}, hits = { 'standing' } }`).ok).toBe(false);
+  });
+
+  it('runs emptygun through Main.lua: spawns a marked zombie, runs fight, prints PASS, cleans up', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      HELD = nil
+      ${LOOP_FOR_KIT}
+      STEP(1000)                                   -- no scenario.txt at load
+      local wild = ZOMBIE(130, 130)                -- a zombie the scenario did not spawn
+      ACTION = nil
+      getFileReader = (function(orig)
+        return function(name, create)
+          if name == 'JevPlays/scenario.txt' then
+            if not SCENARIO then return nil end
+            local lines, i = {}, 0
+            for line in string.gmatch(SCENARIO, '[^\\n]+') do lines[#lines + 1] = line end
+            return { readLine = function() i = i + 1; return lines[i] end, close = function() end }
+          end
+          return orig(name, create)
+        end
+      end)(getFileReader)
+      SCENARIO = 'seq=7\\nname=emptygun\\n'
+      STEP(250)                                    -- read, set up and spawned in the same tick
+      local zombiesDuring = #ZOMBIES
+      for _ = 1, 20 do STEP(250) end
+      return { spawned = SPAWNED, lines = SCENARIO_LINES(), healed = HEALED, god = GOD,
+        left = #ZOMBIES, wildLeft = ZOMBIES[1] == wild, zombiesDuring = zombiesDuring, inv = NAMES(),
+        state = string.match(STATE, '"scenario":(%b{})') }
+    `) as {
+      spawned: { x: number; y: number; knocked: boolean }[];
+      lines: string[];
+      healed: number;
+      god: boolean;
+      left: number;
+      wildLeft: boolean;
+      zombiesDuring: number;
+      inv: string[];
+      state: string;
+    };
+    expect(out.spawned).toHaveLength(1);
+    // 5 tiles east of the player at 100.5,100.5, the way the player faces.
+    expect(out.spawned[0]).toMatchObject({ x: 105, y: 100, knocked: false });
+    expect(out.zombiesDuring).toBe(2);
+    expect(out.lines).toHaveLength(1);
+    expect(out.lines[0]).toMatch(/^\[JevPlays\] scenario emptygun: PASS \(fight failed after 0 s: no usable weapon/);
+    expect(out.healed).toBe(1);
+    expect(out.god).toBe(false);                   // back to how it was
+    expect(out.left).toBe(1);
+    expect(out.wildLeft).toBe(true);               // only marked zombies are removed
+    expect(out.inv).toEqual(['Base.BaseballBat']); // testkit clear took the revolver back
+    const state = JSON.parse(out.state) as { seq: number; lines: string[] };
+    expect(state.seq).toBe(7);
+    expect(state.lines[0]).toMatch(/^scenario emptygun: PASS/);
+  });
+
+  it('crawler: spawns a crawler and a standing zombie, records hits from OnWeaponHitCharacter in order', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local fightRun = { name = 'fight', status = 'running', startMs = 0, kind = 'melee', shots = 0 }
+      local reported, started = {}, 0
+      local ctx = { startSkill = function() started = started + 1; return fightRun end, stopSkill = function() end,
+        report = function(l) reported[#reported + 1] = l end }
+      NOW = 0
+      Scenario.start('crawler', 3, PLAYER, NOW, ctx)
+      Scenario.update(PLAYER, NOW, ctx)              -- set up: spawn
+      local crawler, standing = ZOMBIES[1], ZOMBIES[2]
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)   -- settled: fight starts
+      local bat = { __class = 'HandWeapon' }
+      function bat:isRanged() return false end
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, crawler, bat)
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, (function() local w = ZOMBIE(120, 120); w.__class = 'IsoZombie'; function w:getModData() return {} end; return w end)(), bat)  -- not spawned by the scenario
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, standing, bat)
+      crawler.dead, standing.dead = true, true
+      fightRun.status, fightRun.reason, fightRun.endMs = 'done', 'no zombie within 6', 5000
+      NOW = 5000; Scenario.update(PLAYER, NOW, ctx)
+      return { spawned = SPAWNED, started = started, reported = reported, roles = { crawler.modData.JevPlaysScenario,
+        standing.modData.JevPlaysScenario } }
+    `) as { spawned: { x: number; y: number; crawler: boolean; knocked: boolean }[]; started: number; reported: string[]; roles: string[] };
+    // Crawler 2.5 tiles east; standing 5 tiles at 45 degrees (south-east: +y is south).
+    expect(out.spawned).toEqual([
+      { x: 103, y: 100, crawler: true, knocked: false },
+      { x: 104, y: 104, crawler: false, knocked: false },
+    ]);
+    expect(out.roles).toEqual(['crawler', 'standing']);
+    expect(out.started).toBe(1);
+    expect(out.reported).toEqual([
+      'scenario crawler: PASS (fight done after 5 s: no zombie within 6; weapon melee; shots 0, shot hits 0, hits 2, stomps 0; first hit crawler; all dead)',
+    ]);
+  });
+
+  it('all skips every scenario when the player carries a weapon of their own, and sums up', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local mine = { __class = 'HandWeapon', modData = {} }
+      function mine:getModData() return self.modData end
+      function mine:getDisplayName() return 'Axe' end
+      INV[#INV + 1] = mine
+      local reported = {}
+      local ctx = { startSkill = function() error('no fight should start') end, stopSkill = function() end,
+        report = function(l) reported[#reported + 1] = l end }
+      NOW = 0
+      Scenario.start('all', 1, PLAYER, NOW, ctx)
+      for _ = 1, 20 do NOW = NOW + 1000; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, running = Scenario.running(), spawned = #SPAWNED }
+    `) as { reported: string[]; running: boolean; spawned: number };
+    expect(out.spawned).toBe(0);
+    expect(out.running).toBe(false);
+    expect(out.reported).toHaveLength(9);
+    expect(out.reported[0]).toBe(
+      'scenario gun: SKIP (the player carries weapons testkit did not add (Axe): fight would use them; drop them or use another save)',
+    );
+    expect(out.reported[8]).toBe('scenario all: 0/0 PASS (8 skipped)');
   });
 });

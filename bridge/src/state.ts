@@ -39,6 +39,8 @@ export const StateSchema = z.object({
   }),
   // TEST ONLY: the result of the last `npm run cmd -- testkit` since the game loaded.
   testkit: z.object({ seq: z.number().int().positive(), result: z.string() }).nullish(),
+  // TEST ONLY: the result lines of the last `npm run cmd -- scenario` since the game loaded.
+  scenario: z.object({ seq: z.number().int().positive(), lines: z.array(z.string()) }).nullish(),
   skill: z.object({
     name: z.enum(['flee', 'fight', 'loot', 'eat', 'wait', 'travel']),
     status: z.enum(['running', 'done', 'failed']),

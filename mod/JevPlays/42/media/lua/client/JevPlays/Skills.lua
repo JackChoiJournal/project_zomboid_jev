@@ -740,6 +740,7 @@ local function stomp(run, player, now, nearest)
     run.lastSwingMs = now
     if not ballisticsReady(player) then return 'next', 'cannot stomp: player has no ballistics controller' end
     log(string.format('fight: stomping a zombie on the ground %.1f tiles away', nearest.dist))
+    run.stomps = (run.stomps or 0) + 1
     -- The shove button's call (IsoPlayer: setDoShove, then AttemptAttack): on a zombie on the
     -- ground that near, CombatManager.calculateAttackVars aims at the floor, and a shove at the
     -- floor is a stomp.

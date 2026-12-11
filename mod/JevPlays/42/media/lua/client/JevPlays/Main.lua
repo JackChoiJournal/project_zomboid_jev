@@ -2,13 +2,15 @@
 -- Every 1000 ms (real time): write the player's state to Zomboid/Lua/JevPlays/state.json.
 -- Every 250 ms (real time): read Zomboid/Lua/JevPlays/action.txt and start the skill it asks for.
 -- Every tick: move the running skill on.
--- TEST ONLY: every 250 ms also read Zomboid/Lua/JevPlays/testkit.txt (TestKit.lua).
+-- TEST ONLY: every 250 ms also read Zomboid/Lua/JevPlays/testkit.txt (TestKit.lua) and
+-- scenario.txt (Scenario.lua), and move a running scenario on every tick.
 
 local Json = require('JevPlays/Json')
 local State = require('JevPlays/State')
 local Action = require('JevPlays/Action')
 local Skills = require('JevPlays/Skills')
 local TestKit = require('JevPlays/TestKit')
+local Scenario = require('JevPlays/Scenario')
 
 -- Build.lua is written by `npm run deploy` (bridge/src/deploy.ts) into the deployed copy only:
 -- it returns the git commit, so console.txt shows which code the game really loaded.
@@ -35,7 +37,12 @@ local JevPlays = {
     -- The same for testkit.txt, and the last kit's result, which state.json carries to the bridge.
     lastTestkitSeq = nil,
     testkit = nil,
+    -- The same for scenario.txt; scenario = { seq, lines } carries the result lines to the bridge.
+    lastScenarioSeq = nil,
+    scenario = nil,
 }
+
+local SCENARIO_MAX_LINES = 20
 
 local function logThrottled(key, now, msg)
     local last = JevPlays.lastErrorMs[key] or 0
@@ -51,6 +58,7 @@ local function writeState(player, now)
     state.seq = JevPlays.seq
     state.ts = now
     state.testkit = JevPlays.testkit
+    state.scenario = JevPlays.scenario
 
     local text = Json.encode(state)
     -- createIfNull = true, append = false: overwrite the whole file each time.
@@ -114,6 +122,50 @@ local function readTestkit(player)
     JevPlays.testkit = { seq = cmd.seq, result = result }
 end
 
+-- What Scenario.lua may do to the running skill, and where its result lines go.
+local scenarioCtx = {
+    startSkill = function(name)
+        local player, now = getPlayer(), getTimestampMs()
+        Skills.stop(JevPlays.run, player, now)
+        JevPlays.run = Skills.start(name, player, now, nil)
+        return JevPlays.run
+    end,
+    stopSkill = function()
+        if JevPlays.run and JevPlays.run.status == 'running' and JevPlays.run.name ~= 'wait' then
+            local player, now = getPlayer(), getTimestampMs()
+            Skills.stop(JevPlays.run, player, now)
+            JevPlays.run = Skills.start('wait', player, now, nil)
+        end
+    end,
+    report = function(line)
+        local s = JevPlays.scenario
+        if not s then return end
+        s.lines[#s.lines + 1] = line
+        if #s.lines > SCENARIO_MAX_LINES then table.remove(s.lines, 1) end
+    end,
+}
+
+local function readScenario(player, now)
+    local text = Scenario.readFile()
+    if not text then
+        if JevPlays.lastScenarioSeq == nil then JevPlays.lastScenarioSeq = 0 end
+        return
+    end
+    if JevPlays.lastScenarioSeq == nil then
+        local cmd = Scenario.parse(text, nil)
+        if cmd then
+            JevPlays.lastScenarioSeq = cmd.seq
+            print('[JevPlays] scenario.txt at seq ' .. cmd.seq .. ' (' .. cmd.name .. ') left from before; waiting for a newer one')
+        end
+        return
+    end
+    local cmd = Scenario.parse(text, JevPlays.lastScenarioSeq)
+    if not cmd then return end
+    JevPlays.lastScenarioSeq = cmd.seq
+    JevPlays.scenario = { seq = cmd.seq, lines = Json.array({}) }
+    Scenario.start(cmd.name, cmd.seq, player, now, scenarioCtx)
+end
+
 local function onTick()
     local now = getTimestampMs()
     local player = getPlayer()
@@ -132,7 +184,12 @@ local function onTick()
         if not ok then logThrottled('read', now, 'failed to read action: ' .. tostring(err)) end
         local okK, errK = pcall(readTestkit, player)
         if not okK then logThrottled('testkit', now, 'failed to read testkit: ' .. tostring(errK)) end
+        local okS, errS = pcall(readScenario, player, now)
+        if not okS then logThrottled('scenario', now, 'failed to read scenario: ' .. tostring(errS)) end
     end
+
+    local okSc, errSc = pcall(Scenario.update, player, now, scenarioCtx)
+    if not okSc then logThrottled('scenario-update', now, 'scenario update failed: ' .. tostring(errSc)) end
 
     local ok, err = pcall(Skills.update, JevPlays.run, player, now)
     if not ok then logThrottled('skill', now, 'skill update failed: ' .. tostring(err)) end
