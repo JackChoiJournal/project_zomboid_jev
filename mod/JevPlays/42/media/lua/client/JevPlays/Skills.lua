@@ -45,7 +45,19 @@ local function queued(action)
     return action ~= nil and ISTimedActionQueue.hasAction(action)
 end
 
---- Live zombies on the player's floor within radius, nearest first: { zombie, dist, dx, dy }.
+--- Is the zombie lying on the ground: fallen, knocked down, or playing dead? A check the game
+--- does not answer counts as standing.
+local function isDown(z)
+    for _, name in ipairs({ 'isOnFloor', 'isProne', 'isKnockedDown', 'isFakeDead' }) do
+        local ok, yes = pcall(function() return z[name](z) end)
+        if ok and yes == true then return true end
+    end
+    return false
+end
+Skills.isDown = isDown
+
+--- Live zombies on the player's floor within radius: { zombie, dist, dx, dy, down }. Standing
+--- ones come first, nearest first; then those on the ground, nearest first (tsk_12).
 local function zombiesNear(player, radius)
     local px, py, pz = player:getX(), player:getY(), player:getZ()
     local found = {}
@@ -56,11 +68,14 @@ local function zombiesNear(player, radius)
             local dx, dy = z:getX() - px, z:getY() - py
             local dist = math.sqrt(dx * dx + dy * dy)
             if dist <= radius then
-                found[#found + 1] = { zombie = z, dist = dist, dx = dx, dy = dy }
+                found[#found + 1] = { zombie = z, dist = dist, dx = dx, dy = dy, down = isDown(z) }
             end
         end
     end
-    table.sort(found, function(a, b) return a.dist < b.dist end)
+    table.sort(found, function(a, b)
+        if a.down ~= b.down then return not a.down end
+        return a.dist < b.dist
+    end)
     return found
 end
 Skills.zombiesNear = zombiesNear
@@ -510,6 +525,16 @@ function FIRE.update(run, player, now, nearest)
         run.aimSince = now
         log(string.format('fight: aiming %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
     end
+    -- Shots fly at standing height and miss a zombie on the ground (tsk_12: 16 shots, no hit).
+    -- Only zombies on the ground are left: hold fire until one stands or a standing one comes.
+    if nearest.down then
+        if run.holdingFire ~= nearest.zombie then
+            run.holdingFire = nearest.zombie
+            log(string.format('fight: holding fire: the zombie %.1f tiles away is on the ground', nearest.dist))
+        end
+        return nil
+    end
+    run.holdingFire = nil
     local range = Skills.FIGHT_RANGE
     local ok, r = pcall(function() return gun:getMaxRange(player) end)
     if ok and r then range = r end
@@ -639,12 +664,20 @@ function MELEE.update(run, player, now, nearest)
         if not ballisticsReady(player) then
             return 'next', 'cannot swing: player has no ballistics controller'
         end
-        log(string.format('fight: swinging %s at a zombie %.1f tiles away',
-            weapon and weapon:getDisplayName() or 'bare hands', nearest.dist))
-        -- The same call the game's own attack hook makes (ISReloadWeaponAction.attackHook).
+        local name = weapon and weapon:getDisplayName() or 'bare hands'
+        local minRange = weapon and gunMinRange(weapon) or nil
+        if minRange and not nearest.down and nearest.dist < minRange then
+            log(string.format('fight: zombie %.1f tiles away is inside %s\'s %.2f-tile minimum range: '
+                .. 'the game shoves it', nearest.dist, name, minRange))
+        else
+            log(string.format('fight: swinging %s at a zombie %.1f tiles away', name, nearest.dist))
+        end
+        -- The attack button's call (IsoLivingCharacter.AttemptAttack): the game works out the
+        -- attack first (CombatManager.calculateAttackVars shoves a standing zombie inside the
+        -- weapon's minimum range), then its attack hook swings (ISReloadWeaponAction.attackHook).
         local ok, err = pcall(function()
             player:setIsAiming(true)
-            player:DoAttack(0)
+            player:AttemptAttack(0)
         end)
         if not ok and not run.swingErrorLogged then
             run.swingErrorLogged = true
@@ -703,6 +736,20 @@ function fight.update(run, player, now)
                 hidden, hidden == 1 and '' or 's'))
         end
     end
+    -- Standing zombies come first in `near`: say when one is taken over a nearer one on the ground.
+    local downNearer = 0
+    if nearest and not nearest.down then
+        for _, zed in ipairs(near) do
+            if zed.down and zed.dist < nearest.dist then downNearer = downNearer + 1 end
+        end
+    end
+    if downNearer ~= (run.downNearer or 0) then
+        run.downNearer = downNearer
+        if downNearer > 0 then
+            log(string.format('fight: taking the standing zombie %.1f tiles away over %d nearer on the ground',
+                nearest.dist, downNearer))
+        end
+    end
     if not nearest then
         if #near > 0 then
             return 'done', string.format('no zombie within %d that the player can see and reach (%d behind a wall, door or window)',
@@ -757,9 +804,24 @@ local function onHitZombie(zombie, wielder, bodyPart, weapon)
 end
 Skills.onHitZombie = onHitZombie
 
+-- IsoGameCharacter.Hit fires OnWeaponHitCharacter for every weapon hit, shots included: 16 shots
+-- in console.txt (tsk_12) gave no OnHitZombie line, so a shot that hits is logged from here.
+local function onWeaponHitCharacter(wielder, target, weapon)
+    local run = Skills.fightRun
+    if not run or run.status ~= 'running' or wielder ~= getPlayer() then return end
+    if not weapon or not isFirearm(weapon) then return end
+    local ok, zombie = pcall(function() return instanceof(target, 'IsoZombie') end)
+    if not (ok and zombie) then return end
+    run.shotHits = (run.shotHits or 0) + 1
+    log(string.format('fight: shot hit a zombie (%s, shot hit %d)',
+        isDown(target) and 'on the ground' or 'standing', run.shotHits))
+end
+Skills.onWeaponHitCharacter = onWeaponHitCharacter
+
 if Events then
     if Events.OnWeaponSwingHitPoint then Events.OnWeaponSwingHitPoint.Add(onShotFired) end
     if Events.OnHitZombie then Events.OnHitZombie.Add(onHitZombie) end
+    if Events.OnWeaponHitCharacter then Events.OnWeaponHitCharacter.Add(onWeaponHitCharacter) end
 end
 
 ----------------------------------------------------------------------------------------------

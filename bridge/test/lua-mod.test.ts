@@ -67,7 +67,9 @@ function ZOMBIE(x, y)
   function z:getX() return self.x end
   function z:getY() return self.y end
   function z:getZ() return 0 end
-  function z:isDead() return false end
+  -- z.dead: dead; z.down: lying on the ground (IsoGameCharacter.isOnFloor).
+  function z:isDead() return self.dead == true end
+  function z:isOnFloor() return self.down == true end
   ZOMBIES[#ZOMBIES + 1] = z
   return z
 end
@@ -1043,6 +1045,135 @@ describe('Skills.lua lifecycle', () => {
       swings: 1,
       stoppedWalk: true,
       faced: true,
+    });
+  });
+
+  // tsk_12: shots missed zombies on the ground, and a fallen zombie was taken before one at hand.
+  it('fight shoots a standing zombie before a nearer one on the ground', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(102.5, 100.5); fallen.down = true   -- 2 tiles, on the ground
+        local standing = ZOMBIE(100.5, 104.5)                      -- 4 tiles, standing
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { faced = PLAYER.faced == standing, shots = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      faced: true,
+      shots: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'taking the standing zombie 4.0 tiles away over 1 nearer on the ground',
+        'aiming Shotgun at a zombie 4.0 tiles away',
+        'try 1: firing Shotgun at a zombie 4.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('fight does not shoot a zombie on the ground; it shoots once the zombie stands', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(103.5, 100.5); z.down = true              -- 3 tiles, on the ground
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 3000)
+        local held = { shots = SHOTS, aiming = PLAYER.aiming, faced = PLAYER.faced == z, status = run.status }
+        z.down = false                                             -- it gets up
+        Skills.update(run, PLAYER, 3200)
+        return { held = held, shots = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      held: { shots: 0, aiming: true, faced: true, status: 'running' },
+      shots: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 3.0 tiles away',
+        'holding fire: the zombie 3.0 tiles away is on the ground',
+        'try 1: firing Shotgun at a zombie 3.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('melee turns from a zombie on the ground to a standing one that walks up', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(101.3, 100.5); fallen.down = true    -- 0.8 tiles, on the ground, in reach
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)                            -- only one on the ground: swing at it
+        local first = { swings = PLAYER.swings, faced = PLAYER.faced == fallen }
+        local walker = ZOMBIE(100.5, 101.4)                        -- a standing one comes up: 0.9 tiles
+        Skills.update(run, PLAYER, 2000)
+        return { first = first, swings = PLAYER.swings, faced = PLAYER.faced == walker, status = run.status }
+      `),
+    ).toEqual({ first: { swings: 1, faced: true }, swings: 2, faced: true, status: 'running' });
+  });
+
+  it('melee walks to a standing zombie rather than a nearer one on the ground', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(102.5, 100.5); fallen.down = true    -- 2 tiles, on the ground
+        ZOMBIE(100.5, 104.5)                                       -- 4 tiles, standing
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        return { swings = PLAYER.swings, walkTo = walk and { walk.target.x, walk.target.y } }
+      `),
+    ).toEqual({ swings: 0, walkTo: [100, 104] });
+  });
+
+  it('fight does not count dead zombies', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local dead = ZOMBIE(101.5, 100.5); dead.dead = true        -- 1 tile, dead
+        local alive = ZOMBIE(100.5, 104.5)                         -- 4 tiles
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        local first = { faced = PLAYER.faced == alive, shots = SHOTS }
+        alive.dead = true
+        Skills.update(run, PLAYER, 1600)
+        return { first = first, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ first: { faced: true, shots: 1 }, status: 'done', reason: 'no zombie within 6' });
+  });
+
+  it('melee lets the game shove a standing zombie inside the weapon minimum range', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        function KNIFE:getMinRange() return 0.61 end
+        local attempts = 0
+        local attempt = PLAYER.AttemptAttack
+        function PLAYER:AttemptAttack(c) attempts = attempts + 1; return attempt(self, c) end
+        ZOMBIE(101.0, 100.5)                                       -- 0.5 tiles
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { attempts = attempts, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      attempts: 1,
+      log: [
+        'skipping firearm: no gun with ammo',
+        'using melee Knife',
+        "zombie 0.5 tiles away is inside Knife's 0.61-tile minimum range: the game shoves it",
+      ],
     });
   });
 
