@@ -10,6 +10,10 @@ local State = require('JevPlays/State')
 
 local Skills = {}
 
+-- Which kind of weapon fight tries first; the next kind is used when one cannot be (no weapon,
+-- out of ammo). Kinds: 'firearm', 'melee'. Change the order here to prefer melee.
+Skills.WEAPON_ORDER = { 'firearm', 'melee' }
+
 -- Real-time limits from the plan. eat has none in the plan; 60 s only keeps it from hanging.
 Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000 }
 
@@ -20,6 +24,11 @@ local FIGHT_RADIUS = 3
 local FIGHT_GRACE_MS = 3000      -- a zombie within 6 tiles at the start is still coming: wait for it
 local FIGHT_GRACE_RADIUS = 6
 local FIGHT_SWING_MS = 800       -- at most one swing per 0.8 s
+local FIGHT_AIM_MS = 600         -- aim this long before the first shot
+local FIGHT_SHOT_MS = 1000       -- at most one shot per second
+local FIGHT_BALLISTICS_WAIT_MS = 2000 -- aiming this long with no ballistics controller: give up the gun
+local FIGHT_AFTER_SHOT_MS = 100  -- after a shot, wait this long before racking or reloading
+local FIGHT_MAX_RELOADS = 4      -- rack/reload attempts in a row without a shot before giving up the gun
 local LOOT_MAX_CANDIDATES = 5
 
 -- Containers loot could not reach this session, so it does not walk at them again.
@@ -153,8 +162,12 @@ function flee.stop(run, player)
 end
 
 ----------------------------------------------------------------------------------------------
--- fight: equip the best melee weapon, face the nearest zombie and swing.
--- Ends: no zombie within 3, or 20 s. Fails at once with no melee weapon (guns: tsk_5).
+-- fight: use a weapon on the nearest zombie, trying the kinds in Skills.WEAPON_ORDER in turn.
+--   firearm: equip a gun that can fire or be reloaded, aim at the nearest zombie and shoot;
+--            rack or reload with the game's own actions when it is empty.
+--   melee:   equip the best melee weapon, face the nearest zombie and swing.
+-- A kind that cannot be used, or stops being usable (out of ammo), hands over to the next kind.
+-- Ends: no zombie within 3, or 20 s. Fails at once when no kind has a usable weapon.
 
 local fight = {}
 
@@ -175,7 +188,174 @@ local function isRangedWeapon(item)
     return ok and yes
 end
 
-local function bestWeapon(player)
+local function isFirearm(item)
+    local ok, yes = pcall(function()
+        return instanceof(item, 'HandWeapon') and item:isAimedFirearm() and not item:isBroken()
+    end)
+    return ok and yes
+end
+
+-- The game swings and shoots through CombatManager.attackCollisionCheck, which calls the
+-- player's BallisticsController. When that is null the NullPointerException is thrown from the
+-- animation update, outside Lua: no pcall catches it and the game drops to the main menu
+-- (tsk_4). So never attack without one: ask for it, let the game make it (updateBallistics),
+-- and give up on the attack if it is still missing.
+local function ballisticsReady(player)
+    local ok, bc = pcall(function() return player:getBallisticsController() end)
+    if ok and bc ~= nil then return true end
+    pcall(function() player:updateBallistics() end)
+    ok, bc = pcall(function() return player:getBallisticsController() end)
+    return ok and bc ~= nil
+end
+Skills.ballisticsReady = ballisticsReady
+
+--- Anything in the player's action queue (equip, reload, rack), or an action still playing.
+local function busy(player)
+    local ok, q = pcall(ISTimedActionQueue.getTimedActionQueue, player)
+    if ok and q and q.queue and #q.queue > 0 then return true end
+    local ok2, doing = pcall(ISTimedActionQueue.isPlayerDoingAction, player)
+    return ok2 and doing == true
+end
+
+local function equip(run, player, item)
+    transferIfNeeded(player, item)
+    run.equip = ISEquipWeaponAction:new(player, item, 50, true, item:isTwoHandWeapon())
+    ISTimedActionQueue.add(run.equip)
+    log('fight: equipping ' .. item:getDisplayName())
+end
+
+local function stopAiming(run, player)
+    run.aimSince = nil
+    pcall(function() player:setIsAiming(false) end)
+end
+
+local WEAPONS = {}
+
+-- firearm -----------------------------------------------------------------------------------
+
+local FIRE = {}
+WEAPONS.firearm = FIRE
+
+--- Loose rounds in the inventory (bags included) of the ammo this gun takes.
+local function looseRounds(player, gun)
+    local ok, n = pcall(function()
+        return player:getInventory():getItemCountRecurse(gun:getAmmoType():getItemKey())
+    end)
+    return (ok and n) or 0
+end
+
+--- What the gun needs before it fires: 'ready', 'rack', 'reload', or nil when it cannot be made
+--- to fire with what the player carries. Same checks as the game's reload code
+--- (ISReloadWeaponAction.canShoot / canRack / BeginAutomaticReload).
+local function gunState(player, gun)
+    if ISReloadWeaponAction.canShoot(player, gun) then return 'ready' end
+    if ISReloadWeaponAction.canRack(gun) then return 'rack' end
+    if gun:isJammed() then return nil end
+    if gun:getMagazineType() then
+        local mag = gun:getBestMagazine(player)
+        if mag and mag:getCurrentAmmoCount() > 0 then return 'reload' end
+        if (mag or gun:isContainsClip()) and looseRounds(player, gun) > 0 then return 'reload' end
+        return nil
+    end
+    if gun:getAmmoType() and gun:getCurrentAmmoCount() < gun:getMaxAmmo()
+        and looseRounds(player, gun) > 0 then
+        return 'reload'
+    end
+    return nil
+end
+Skills.gunState = gunState
+
+local function safeGunState(player, gun)
+    local ok, state = pcall(gunState, player, gun)
+    if ok then return state end
+    return nil
+end
+
+local STATE_RANK = { ready = 3, rack = 2, reload = 1 }
+
+--- The gun to use: the one in hand if it can be made to fire, else the readiest one carried.
+function FIRE.pick(player)
+    local held = player:getPrimaryHandItem()
+    if held and isFirearm(held) and safeGunState(player, held) then return held end
+    local guns = player:getInventory():getAllEvalRecurse(isFirearm)
+    local best, bestRank = nil, 0
+    for i = 0, guns:size() - 1 do
+        local gun = guns:get(i)
+        local rank = STATE_RANK[safeGunState(player, gun)] or 0
+        if rank > bestRank then best, bestRank = gun, rank end
+    end
+    if best then return best end
+    return nil, 'no gun with ammo'
+end
+
+function FIRE.begin(run, player, gun)
+    run.gun, run.aimSince, run.lastShotMs, run.reloads = gun, nil, nil, 0
+    if player:getPrimaryHandItem() ~= gun then equip(run, player, gun) end
+end
+
+function FIRE.update(run, player, now, nearest)
+    local gun = run.gun
+    if player:getPrimaryHandItem() ~= gun then return 'next', 'could not get the gun in hand' end
+    if busy(player) then
+        -- Reloading or racking: those actions want the gun lowered.
+        if run.aimSince then stopAiming(run, player) end
+        return nil
+    end
+    if player:isAttacking() then return nil end
+    -- A pump or bolt gun gets its rack from the game once the shot ends (OnPlayerAttackFinished):
+    -- give that a moment to be queued instead of racking twice.
+    if run.lastShotMs and now - run.lastShotMs < FIGHT_AFTER_SHOT_MS then return nil end
+    local state = safeGunState(player, gun)
+    if state == 'rack' or state == 'reload' then
+        if run.reloads >= FIGHT_MAX_RELOADS then
+            return 'next', 'the gun still cannot fire after reloading'
+        end
+        run.reloads = run.reloads + 1
+        stopAiming(run, player)
+        if state == 'rack' then
+            log('fight: racking ' .. gun:getDisplayName())
+            ISTimedActionQueue.add(ISRackFirearm:new(player, gun))
+        else
+            log('fight: reloading ' .. gun:getDisplayName())
+            ISReloadWeaponAction.BeginAutomaticReload(player, gun)
+            if not busy(player) then return 'next', 'the gun could not be reloaded' end
+        end
+        return nil
+    end
+    if state ~= 'ready' then return 'next', 'the gun is out of ammo' end
+
+    player:faceThisObject(nearest.zombie)
+    player:setIsAiming(true)
+    if not run.aimSince then run.aimSince = now end
+    local range = FIGHT_GRACE_RADIUS
+    local ok, r = pcall(function() return gun:getMaxRange(player) end)
+    if ok and r then range = r end
+    if nearest.dist > range then return nil end
+    if now - run.aimSince < FIGHT_AIM_MS then return nil end
+    if run.lastShotMs and now - run.lastShotMs < FIGHT_SHOT_MS then return nil end
+    if not ballisticsReady(player) then
+        if now - run.aimSince >= FIGHT_BALLISTICS_WAIT_MS then
+            return 'next', 'cannot shoot: player has no ballistics controller'
+        end
+        return nil
+    end
+    run.lastShotMs = now
+    run.reloads = 0
+    -- The game's own attack hook for the attack button: checks the chamber, makes the shot's
+    -- noise (which draws zombies) and calls DoAttack. Ammo and racking follow from its events.
+    local okShot, err = pcall(ISReloadWeaponAction.attackHook, player, 0, gun)
+    if not okShot and not run.shotErrorLogged then
+        run.shotErrorLogged = true
+        log('fight: shot failed: ' .. tostring(err))
+    end
+end
+
+-- melee -------------------------------------------------------------------------------------
+
+local MELEE = {}
+WEAPONS.melee = MELEE
+
+local function bestMelee(player)
     local items = player:getInventory():getAllEvalRecurse(function(item)
         local ok, yes = pcall(isMeleeWeapon, item)
         return ok and yes
@@ -189,54 +369,26 @@ local function bestWeapon(player)
     return best, bestScore
 end
 
--- The game swings through CombatManager.attackCollisionCheck, which calls the player's
--- BallisticsController. When that is null the NullPointerException is thrown from the
--- animation update, outside Lua: no pcall catches it and the game drops to the main menu
--- (tsk_4). So never swing without one: ask for it, let the game make it (updateBallistics),
--- and give up on the swing if it is still missing.
-local function ballisticsReady(player)
-    local ok, bc = pcall(function() return player:getBallisticsController() end)
-    if ok and bc ~= nil then return true end
-    pcall(function() player:updateBallistics() end)
-    ok, bc = pcall(function() return player:getBallisticsController() end)
-    return ok and bc ~= nil
-end
-Skills.ballisticsReady = ballisticsReady
-
-function fight.start(run, player)
-    run.lastSwingMs = nil
-    local best, bestScore = bestWeapon(player)
+--- The melee weapon to use: the best one carried, or the one in hand when it is as good.
+function MELEE.pick(player)
+    local best, bestScore = bestMelee(player)
     local held = player:getPrimaryHandItem()
-    local heldScore = -1
-    if held and isMeleeWeapon(held) then heldScore = weaponScore(held) end
-    if best and best ~= held and bestScore > heldScore then
-        transferIfNeeded(player, best)
-        run.equip = ISEquipWeaponAction:new(player, best, 50, true, best:isTwoHandWeapon())
-        ISTimedActionQueue.add(run.equip)
-        log('fight: equipping ' .. best:getDisplayName())
-    elseif not best and heldScore < 0 then
-        -- No melee weapon. Shooting is not written yet (tsk_5), and DoAttack with a gun in hand
-        -- takes the firearm path that reached the null BallisticsController (tsk_4): fail instead.
-        if held and isRangedWeapon(held) then
-            return 'failed', 'only a gun, no melee weapon (shooting not supported yet)'
-        end
-        return 'failed', 'no weapon'
-    end
+    if held and isMeleeWeapon(held) and weaponScore(held) >= bestScore then return held end
+    if best then return best end
+    return nil, 'no melee weapon'
 end
 
-function fight.update(run, player, now)
-    if queued(run.equip) then return nil end
-    local zeds = zombiesNear(player, FIGHT_GRACE_RADIUS)
-    local nearest = zeds[1]
-    if not nearest or nearest.dist > FIGHT_RADIUS then
-        if nearest and now - run.startMs < FIGHT_GRACE_MS then
-            player:faceThisObject(nearest.zombie)
-            return nil
-        end
-        return 'done', 'no zombie within 3'
-    end
+function MELEE.begin(run, player, item)
+    run.lastSwingMs = nil
+    stopAiming(run, player)
+    if player:getPrimaryHandItem() ~= item then equip(run, player, item) end
+end
+
+function MELEE.update(run, player, now, nearest)
     player:faceThisObject(nearest.zombie)
     local weapon = player:getPrimaryHandItem()
+    -- DoAttack with a gun in hand takes the firearm path (tsk_4): never swing one.
+    if weapon and isRangedWeapon(weapon) then return 'next', 'cannot swing: a gun is in hand' end
     local range = 1.0
     if weapon and instanceof(weapon, 'HandWeapon') then
         local ok, r = pcall(function() return weapon:getMaxRange(player) end)
@@ -246,11 +398,8 @@ function fight.update(run, player, now)
         and (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
         and not player:isAttacking() then
         run.lastSwingMs = now
-        if weapon and isRangedWeapon(weapon) then
-            return 'failed', 'cannot swing: a gun is in hand (shooting not supported yet)'
-        end
         if not ballisticsReady(player) then
-            return 'failed', 'cannot swing: player has no ballistics controller'
+            return 'next', 'cannot swing: player has no ballistics controller'
         end
         -- The same call the game's own attack hook makes (ISReloadWeaponAction.attackHook).
         local ok, err = pcall(function()
@@ -262,6 +411,55 @@ function fight.update(run, player, now)
             log('fight: attack failed: ' .. tostring(err))
         end
     end
+end
+
+-- the skill ---------------------------------------------------------------------------------
+
+--- Take the first kind in WEAPON_ORDER, from position `from` on, that has a usable weapon.
+--- Returns true, or false with the reasons each kind gave.
+local function useKindFrom(run, player, from)
+    for i = from, #Skills.WEAPON_ORDER do
+        local kind = Skills.WEAPON_ORDER[i]
+        local impl = WEAPONS[kind]
+        if impl then
+            local ok, item, why = pcall(impl.pick, player)
+            if ok and item then
+                run.kind, run.kindIndex = kind, i
+                run.equip = nil
+                impl.begin(run, player, item)
+                log('fight: using ' .. kind .. ' ' .. item:getDisplayName())
+                return true
+            end
+            run.whyNot[#run.whyNot + 1] = kind .. ': ' .. tostring(ok and why or item)
+        end
+    end
+    return false
+end
+
+function fight.start(run, player)
+    run.whyNot = {}
+    if not useKindFrom(run, player, 1) then
+        return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
+    end
+end
+
+function fight.update(run, player, now)
+    if queued(run.equip) then return nil end
+    local zeds = zombiesNear(player, FIGHT_GRACE_RADIUS)
+    local nearest = zeds[1]
+    if not nearest or (nearest.dist > FIGHT_RADIUS and now - run.startMs >= FIGHT_GRACE_MS) then
+        return 'done', 'no zombie within 3'
+    end
+    if nearest.dist > FIGHT_RADIUS and run.kind ~= 'firearm' then
+        player:faceThisObject(nearest.zombie)   -- still coming: wait for it
+        return nil
+    end
+    local status, why = WEAPONS[run.kind].update(run, player, now, nearest)
+    if status ~= 'next' then return nil end
+    log('fight: ' .. run.kind .. ' cannot go on: ' .. tostring(why))
+    run.whyNot = { run.kind .. ': ' .. tostring(why) }
+    if useKindFrom(run, player, run.kindIndex + 1) then return nil end
+    return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
 end
 
 function fight.stop(run, player)

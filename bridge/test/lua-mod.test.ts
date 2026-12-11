@@ -31,8 +31,15 @@ ISTimedActionQueue = {
   end,
   clear = function() queue = {}; CLEARED = CLEARED + 1 end,
 }
+ISTimedActionQueue.getTimedActionQueue = function() return { queue = queue } end
 function QUEUE() return queue end
 function FINISH_QUEUE() queue = {} end
+-- Every queued action runs to its end (perform), then the queue is empty.
+function RUN_QUEUE()
+  local q = queue
+  queue = {}
+  for _, a in ipairs(q) do if a.perform then a:perform() end end
+end
 
 function LIST(t)
   return { size = function() return #t end, get = function(_, i) return t[i + 1] end }
@@ -77,10 +84,18 @@ function PLAYER:isDead() return false end
 function PLAYER:getStats()
   return { get = function(_, e) if e == CharacterStat.HUNGER then return 0.5 end return 0.1 end }
 end
+-- INV: the items the player carries (bags included); LOOSE: loose rounds of any gun's ammo.
+INV = {}
+LOOSE = 0
 function PLAYER:getInventory()
   return {
     getFirstEvalRecurse = function() return nil end,
-    getAllEvalRecurse = function() return LIST({}) end,
+    getAllEvalRecurse = function(_, f)
+      local out = {}
+      for _, item in ipairs(INV) do if f(item) then out[#out + 1] = item end end
+      return LIST(out)
+    end,
+    getItemCountRecurse = function() return LOOSE end,
   }
 end
 function PLAYER:faceThisObject(z) self.faced = z end
@@ -93,7 +108,10 @@ function KNIFE:getConditionMax() return 10 end
 function KNIFE:getCondition() return 10 end
 function KNIFE:getMaxDamage() return 1 end
 function KNIFE:getMaxRange() return 1.0 end
-function PLAYER:getPrimaryHandItem() return KNIFE end
+function KNIFE:getDisplayName() return 'Knife' end
+function KNIFE:isTwoHandWeapon() return false end
+HELD = KNIFE
+function PLAYER:getPrimaryHandItem() return HELD end
 function PLAYER:isAttacking() return false end
 function PLAYER:setIsAiming(v) self.aiming = v end
 function PLAYER:DoAttack() self.swings = self.swings + 1 end
@@ -105,6 +123,68 @@ function PLAYER:getBallisticsController() return BALLISTICS end
 function PLAYER:updateBallistics() if BALLISTICS_ON_UPDATE then BALLISTICS = BALLISTICS_ON_UPDATE end end
 function PLAYER:setRunning(v) self.running = v end
 getPlayer = function() return PLAYER end
+
+luautils = { haveToBeTransfered = function() return false end }
+ISEquipWeaponAction = {
+  new = function(self, player, item)
+    return { __class = 'ISEquipWeaponAction', item = item, perform = function(a) HELD = a.item end }
+  end,
+}
+-- A gun without a magazine (a shotgun): ammo in the tube, a round in the chamber or not.
+function GUN(o)
+  local g = { __class = 'HandWeapon', ammo = 0, max = 8, chambered = false, name = 'Shotgun' }
+  for k, v in pairs(o or {}) do g[k] = v end
+  function g:isRanged() return true end
+  function g:isAimedFirearm() return true end
+  function g:isBroken() return false end
+  function g:isJammed() return self.jammed == true end
+  function g:getMagazineType() return self.magType end
+  function g:getBestMagazine() return self.bestMag end
+  function g:isContainsClip() return self.clip == true end
+  function g:getAmmoType() return { getItemKey = function() return 'Base.ShotgunShells' end } end
+  function g:getCurrentAmmoCount() return self.ammo end
+  function g:getMaxAmmo() return self.max end
+  function g:getMaxRange() return 10 end
+  function g:isTwoHandWeapon() return true end
+  function g:getDisplayName() return self.name end
+  return g
+end
+-- The game's reload code, reduced to what a gun without a magazine does.
+SHOTS = 0
+ISReloadWeaponAction = {
+  canShoot = function(_, g) return g.chambered end,
+  canRack = function(g) return not g.chambered and g.ammo > 0 end,
+  attackHook = function(_, _, g)
+    SHOTS = SHOTS + 1
+    g.chambered = false
+  end,
+  BeginAutomaticReload = function(_, g)
+    local n = math.min(LOOSE, g.max - g.ammo)
+    if n <= 0 then return end
+    ISTimedActionQueue.add({ __class = 'ISReloadWeaponAction',
+      perform = function() g.ammo = g.ammo + n; LOOSE = LOOSE - n end })
+  end,
+}
+ISRackFirearm = {
+  new = function(self, _, g)
+    return { __class = 'ISRackFirearm', perform = function()
+      if g.ammo > 0 then g.ammo = g.ammo - 1; g.chambered = true end
+    end }
+  end,
+}
+function BAT()
+  local bat = { __class = 'HandWeapon' }
+  function bat:isRanged() return false end
+  function bat:isAimedFirearm() return false end
+  function bat:isBroken() return false end
+  function bat:getConditionMax() return 10 end
+  function bat:getCondition() return 10 end
+  function bat:getMaxDamage() return 2 end
+  function bat:getMaxRange() return 1.2 end
+  function bat:isTwoHandWeapon() return true end
+  function bat:getDisplayName() return 'Bat' end
+  return bat
+end
 `;
 
 /** Run body with the mod on package.path and the stubs loaded; body returns a value for Json.encode. */
@@ -243,7 +323,10 @@ describe('Skills.lua lifecycle', () => {
         Skills.update(run, PLAYER, 100)
         return { swings = PLAYER.swings, status = run.status, reason = run.reason }
       `),
-    ).toEqual({ swings: 0, status: 'failed', reason: 'cannot swing: player has no ballistics controller' });
+    ).toEqual({
+      swings: 0, status: 'failed',
+      reason: 'no usable weapon (melee: cannot swing: player has no ballistics controller)',
+    });
   });
 
   it('fight swings once updateBallistics makes the controller', () => {
@@ -274,46 +357,27 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ swings: 0, status: 'failed' });
   });
 
-  it('fight fails without crashing when only a gun is held', () => {
+  it('fight fails without crashing when only an empty gun is held and there are no rounds', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
-        local gun = { __class = 'HandWeapon' }
-        function gun:isRanged() return true end
-        function gun:isAimedFirearm() return true end
-        function gun:isBroken() return false end
-        PLAYER.getPrimaryHandItem = function() return gun end
+        HELD = GUN()
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
-        return { swings = PLAYER.swings, status = run.status, reason = run.reason }
+        return { swings = PLAYER.swings, shots = SHOTS, status = run.status, reason = run.reason }
       `),
-    ).toEqual({ swings: 0, status: 'failed', reason: 'only a gun, no melee weapon (shooting not supported yet)' });
+    ).toEqual({
+      swings: 0, shots: 0, status: 'failed',
+      reason: 'no usable weapon (firearm: no gun with ammo; melee: no melee weapon)',
+    });
   });
 
   it('fight never swings with a gun still in hand', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
-        local gun = { __class = 'HandWeapon' }
-        function gun:isRanged() return true end
-        function gun:isAimedFirearm() return true end
-        function gun:isBroken() return false end
-        function gun:getMaxRange() return 10 end
-        local bat = { __class = 'HandWeapon' }
-        function bat:isRanged() return false end
-        function bat:isAimedFirearm() return false end
-        function bat:isBroken() return false end
-        function bat:getConditionMax() return 10 end
-        function bat:getCondition() return 10 end
-        function bat:getMaxDamage() return 1 end
-        function bat:isTwoHandWeapon() return true end
-        function bat:getDisplayName() return 'Bat' end
-        PLAYER.getPrimaryHandItem = function() return gun end
-        PLAYER.getInventory = function()
-          return { getAllEvalRecurse = function(_, f) return LIST(f(bat) and { bat } or {}) end }
-        end
-        luautils = { haveToBeTransfered = function() return false end }
-        ISEquipWeaponAction = { new = function() return { __class = 'ISEquipWeaponAction' } end }
+        HELD = GUN()
+        INV = { BAT() }
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
         local queued = QUEUE()[1] and QUEUE()[1].__class
@@ -323,7 +387,7 @@ describe('Skills.lua lifecycle', () => {
       `),
     ).toEqual({
       queued: 'ISEquipWeaponAction', swings: 0, status: 'failed',
-      reason: 'cannot swing: a gun is in hand (shooting not supported yet)',
+      reason: 'no usable weapon (melee: cannot swing: a gun is in hand)',
     });
   });
 
@@ -331,12 +395,191 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
-        PLAYER.getPrimaryHandItem = function() return nil end
+        HELD = nil
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
         return { swings = PLAYER.swings, status = run.status, reason = run.reason }
       `),
-    ).toEqual({ swings: 0, status: 'failed', reason: 'no weapon' });
+    ).toEqual({
+      swings: 0, status: 'failed',
+      reason: 'no usable weapon (firearm: no gun with ammo; melee: no melee weapon)',
+    });
+  });
+
+  it('fight tries a gun first, as WEAPON_ORDER says', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = KNIFE
+        local gun = GUN({ chambered = true, ammo = 2 })
+        INV = { KNIFE, gun }
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local queued = QUEUE()[1] and QUEUE()[1].item == gun
+        RUN_QUEUE()
+        return { order = Skills.WEAPON_ORDER, kind = run.kind, equippedGun = queued, held = HELD == gun }
+      `),
+    ).toEqual({ order: ['firearm', 'melee'], kind: 'firearm', equippedGun: true, held: true });
+  });
+
+  it('fight uses melee first when WEAPON_ORDER puts it first', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        Skills.WEAPON_ORDER = { 'melee', 'firearm' }
+        local bat = BAT()
+        HELD = GUN({ chambered = true, ammo = 2 })
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 100)
+        return { kind = run.kind, held = HELD == bat, swings = PLAYER.swings, shots = SHOTS }
+      `),
+    ).toEqual({ kind: 'melee', held: true, swings: 1, shots: 0 });
+  });
+
+  it('fight aims, then shoots the nearest zombie with a loaded gun, even one still coming', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(105.5, 100.5)            -- 5 tiles: outside 3, inside the gun's range
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local early = { shots = SHOTS, aiming = PLAYER.aiming, faced = PLAYER.faced == z }
+        Skills.update(run, PLAYER, 800)
+        return { early = early, shots = SHOTS, swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ early: { shots: 0, aiming: true, faced: true }, shots: 1, swings: 0, status: 'running' });
+  });
+
+  it('fight does not shoot without a ballistics controller and gives the gun up after 2 s', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        HELD = GUN({ chambered = true, ammo = 2 })
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 1500)
+        local before = { shots = SHOTS, status = run.status }
+        Skills.update(run, PLAYER, 2200)
+        return { before = before, shots = SHOTS, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      before: { shots: 0, status: 'running' }, shots: 0, status: 'failed',
+      reason: 'no usable weapon (firearm: cannot shoot: player has no ballistics controller; melee: no melee weapon)',
+    });
+  });
+
+  it('fight racks the next round between shots, with the gun lowered', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 3 })
+        HELD = gun
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)            -- shot 1
+        Skills.update(run, PLAYER, 800)            -- empty chamber: rack
+        local racking = { queued = QUEUE()[1] and QUEUE()[1].__class, aiming = PLAYER.aiming }
+        Skills.update(run, PLAYER, 900)            -- still racking: no shot
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 1000)           -- aim again
+        Skills.update(run, PLAYER, 1500)           -- aimed only 0.5 s: no shot yet
+        local mid = SHOTS
+        Skills.update(run, PLAYER, 1700)           -- shot 2
+        return { racking = racking, mid = mid, shots = SHOTS, ammo = gun.ammo, status = run.status }
+      `),
+    ).toEqual({
+      racking: { queued: 'ISRackFirearm', aiming: false }, mid: 1, shots: 2, ammo: 2, status: 'running',
+    });
+  });
+
+  it('fight reloads an empty gun from rounds in the bag, racks, then shoots', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN()
+        LOOSE = 2
+        INV = { gun }
+        HELD = nil
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local kind = run.kind
+        RUN_QUEUE()                                 -- equip
+        Skills.update(run, PLAYER, 100)
+        local reload = QUEUE()[1] and QUEUE()[1].__class
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 200)
+        local rack = QUEUE()[1] and QUEUE()[1].__class
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 300)
+        Skills.update(run, PLAYER, 900)
+        return { kind = kind, reload = reload, rack = rack, shots = SHOTS, loose = LOOSE, ammo = gun.ammo }
+      `),
+    ).toEqual({ kind: 'firearm', reload: 'ISReloadWeaponAction', rack: 'ISRackFirearm', shots: 1, loose: 0, ammo: 1 });
+  });
+
+  it('fight swaps an empty gun for a melee weapon when there are no rounds', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT()
+        HELD = GUN()
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local kind = run.kind
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 100)
+        return { kind = kind, held = HELD == bat, swings = PLAYER.swings, shots = SHOTS, status = run.status }
+      `),
+    ).toEqual({ kind: 'melee', held: true, swings: 1, shots: 0, status: 'running' });
+  });
+
+  it('fight switches to melee when the gun runs dry mid-fight', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT()
+        HELD = GUN({ chambered = true, ammo = 0 })
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)             -- the last round
+        Skills.update(run, PLAYER, 800)             -- out of ammo: equip the bat
+        local kind, aiming = run.kind, PLAYER.aiming
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 900)
+        return { shots = SHOTS, kind = kind, aimingAtSwitch = aiming, held = HELD == bat, swings = PLAYER.swings }
+      `),
+    ).toEqual({ shots: 1, kind: 'melee', aimingAtSwitch: false, held: true, swings: 1 });
+  });
+
+  it('gunState reads magazines the way the game reload does', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local mag = { getCurrentAmmoCount = function() return 5 end }
+        local emptyMag = { getCurrentAmmoCount = function() return 0 end }
+        LOOSE = 0
+        local a = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', bestMag = mag }))
+        local b = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', bestMag = emptyMag }))
+        local c = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', clip = true }))
+        LOOSE = 10
+        local d = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', clip = true }))
+        local e = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip' }))
+        local f = Skills.gunState(PLAYER, GUN({ jammed = true }))
+        local g = Skills.gunState(PLAYER, GUN({ ammo = 1 }))
+        return { a = a, b = b or 'none', c = c or 'none', d = d, e = e or 'none', f = f or 'none', g = g }
+      `),
+    ).toEqual({ a: 'reload', b: 'none', c: 'none', d: 'reload', e: 'none', f: 'none', g: 'rack' });
   });
 
   it('an error inside a skill update only fails that skill', () => {
