@@ -154,7 +154,7 @@ end
 
 ----------------------------------------------------------------------------------------------
 -- fight: equip the best melee weapon, face the nearest zombie and swing.
--- Ends: no zombie within 3, or 20 s.
+-- Ends: no zombie within 3, or 20 s. Fails at once with no melee weapon (guns: tsk_5).
 
 local fight = {}
 
@@ -214,12 +214,13 @@ function fight.start(run, player)
         run.equip = ISEquipWeaponAction:new(player, best, 50, true, best:isTwoHandWeapon())
         ISTimedActionQueue.add(run.equip)
         log('fight: equipping ' .. best:getDisplayName())
-    elseif not best and held and isRangedWeapon(held) then
-        -- No melee weapon: put the gun away and fight bare-handed. DoAttack with a gun in hand
-        -- takes the firearm path, which is what reached the null BallisticsController (tsk_4).
-        run.equip = ISUnequipAction:new(player, held, 20)
-        ISTimedActionQueue.add(run.equip)
-        log('fight: no melee weapon, putting away ' .. held:getDisplayName())
+    elseif not best and heldScore < 0 then
+        -- No melee weapon. Shooting is not written yet (tsk_5), and DoAttack with a gun in hand
+        -- takes the firearm path that reached the null BallisticsController (tsk_4): fail instead.
+        if held and isRangedWeapon(held) then
+            return 'failed', 'only a gun, no melee weapon (shooting not supported yet)'
+        end
+        return 'failed', 'no weapon'
     end
 end
 
@@ -246,7 +247,7 @@ function fight.update(run, player, now)
         and not player:isAttacking() then
         run.lastSwingMs = now
         if weapon and isRangedWeapon(weapon) then
-            return 'failed', 'cannot swing: a gun is in hand and it could not be put away'
+            return 'failed', 'cannot swing: a gun is in hand (shooting not supported yet)'
         end
         if not ballisticsReady(player) then
             return 'failed', 'cannot swing: player has no ballistics controller'

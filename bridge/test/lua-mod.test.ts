@@ -84,7 +84,16 @@ function PLAYER:getInventory()
   }
 end
 function PLAYER:faceThisObject(z) self.faced = z end
-function PLAYER:getPrimaryHandItem() return nil end
+-- A melee weapon in hand by default (fight fails without one).
+KNIFE = { __class = 'HandWeapon' }
+function KNIFE:isRanged() return false end
+function KNIFE:isAimedFirearm() return false end
+function KNIFE:isBroken() return false end
+function KNIFE:getConditionMax() return 10 end
+function KNIFE:getCondition() return 10 end
+function KNIFE:getMaxDamage() return 1 end
+function KNIFE:getMaxRange() return 1.0 end
+function PLAYER:getPrimaryHandItem() return KNIFE end
 function PLAYER:isAttacking() return false end
 function PLAYER:setIsAiming(v) self.aiming = v end
 function PLAYER:DoAttack() self.swings = self.swings + 1 end
@@ -265,7 +274,7 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ swings: 0, status: 'failed' });
   });
 
-  it('fight puts a gun away when there is no melee weapon, then swings bare-handed', () => {
+  it('fight fails without crashing when only a gun is held', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
@@ -273,20 +282,12 @@ describe('Skills.lua lifecycle', () => {
         function gun:isRanged() return true end
         function gun:isAimedFirearm() return true end
         function gun:isBroken() return false end
-        function gun:getDisplayName() return 'JS-2000' end
-        local held = gun
-        PLAYER.getPrimaryHandItem = function() return held end
-        ISUnequipAction = { new = function(self, p, item, t) return { __class = 'ISUnequipAction', item = item } end }
+        PLAYER.getPrimaryHandItem = function() return gun end
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
-        local queued = QUEUE()[1] and QUEUE()[1].__class
-        Skills.update(run, PLAYER, 100)           -- still putting it away: no swing
-        local swingsWhileQueued = PLAYER.swings
-        FINISH_QUEUE(); held = nil                -- the unequip finished
-        Skills.update(run, PLAYER, 200)
-        return { queued = queued, swingsWhileQueued = swingsWhileQueued, swings = PLAYER.swings, status = run.status }
+        return { swings = PLAYER.swings, status = run.status, reason = run.reason }
       `),
-    ).toEqual({ queued: 'ISUnequipAction', swingsWhileQueued: 0, swings: 1, status: 'running' });
+    ).toEqual({ swings: 0, status: 'failed', reason: 'only a gun, no melee weapon (shooting not supported yet)' });
   });
 
   it('fight never swings with a gun still in hand', () => {
@@ -297,17 +298,45 @@ describe('Skills.lua lifecycle', () => {
         function gun:isRanged() return true end
         function gun:isAimedFirearm() return true end
         function gun:isBroken() return false end
-        function gun:getDisplayName() return 'JS-2000' end
         function gun:getMaxRange() return 10 end
+        local bat = { __class = 'HandWeapon' }
+        function bat:isRanged() return false end
+        function bat:isAimedFirearm() return false end
+        function bat:isBroken() return false end
+        function bat:getConditionMax() return 10 end
+        function bat:getCondition() return 10 end
+        function bat:getMaxDamage() return 1 end
+        function bat:isTwoHandWeapon() return true end
+        function bat:getDisplayName() return 'Bat' end
         PLAYER.getPrimaryHandItem = function() return gun end
-        ISUnequipAction = { new = function() return { __class = 'ISUnequipAction' } end }
+        PLAYER.getInventory = function()
+          return { getAllEvalRecurse = function(_, f) return LIST(f(bat) and { bat } or {}) end }
+        end
+        luautils = { haveToBeTransfered = function() return false end }
+        ISEquipWeaponAction = { new = function() return { __class = 'ISEquipWeaponAction' } end }
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
-        FINISH_QUEUE()                            -- dropped without putting the gun away
+        local queued = QUEUE()[1] and QUEUE()[1].__class
+        FINISH_QUEUE()                            -- the equip ended but the gun is still in hand
         Skills.update(run, PLAYER, 100)
+        return { queued = queued, swings = PLAYER.swings, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      queued: 'ISEquipWeaponAction', swings: 0, status: 'failed',
+      reason: 'cannot swing: a gun is in hand (shooting not supported yet)',
+    });
+  });
+
+  it('fight fails at once with no weapon at all', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        PLAYER.getPrimaryHandItem = function() return nil end
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
         return { swings = PLAYER.swings, status = run.status, reason = run.reason }
       `),
-    ).toEqual({ swings: 0, status: 'failed', reason: 'cannot swing: a gun is in hand and it could not be put away' });
+    ).toEqual({ swings: 0, status: 'failed', reason: 'no weapon' });
   });
 
   it('an error inside a skill update only fails that skill', () => {
