@@ -182,6 +182,20 @@ local function bestWeapon(player)
     return best, bestScore
 end
 
+-- The game swings through CombatManager.attackCollisionCheck, which calls the player's
+-- BallisticsController. When that is null the NullPointerException is thrown from the
+-- animation update, outside Lua: no pcall catches it and the game drops to the main menu
+-- (tsk_4). So never swing without one: ask for it, let the game make it (updateBallistics),
+-- and give up on the swing if it is still missing.
+local function ballisticsReady(player)
+    local ok, bc = pcall(function() return player:getBallisticsController() end)
+    if ok and bc ~= nil then return true end
+    pcall(function() player:updateBallistics() end)
+    ok, bc = pcall(function() return player:getBallisticsController() end)
+    return ok and bc ~= nil
+end
+Skills.ballisticsReady = ballisticsReady
+
 function fight.start(run, player)
     run.lastSwingMs = nil
     local best, bestScore = bestWeapon(player)
@@ -218,6 +232,9 @@ function fight.update(run, player, now)
         and (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
         and not player:isAttacking() then
         run.lastSwingMs = now
+        if not ballisticsReady(player) then
+            return 'failed', 'cannot swing: player has no ballistics controller'
+        end
         -- The same call the game's own attack hook makes (ISReloadWeaponAction.attackHook).
         local ok, err = pcall(function()
             player:setIsAiming(true)

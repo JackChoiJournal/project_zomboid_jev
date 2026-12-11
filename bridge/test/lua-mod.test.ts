@@ -88,6 +88,12 @@ function PLAYER:getPrimaryHandItem() return nil end
 function PLAYER:isAttacking() return false end
 function PLAYER:setIsAiming(v) self.aiming = v end
 function PLAYER:DoAttack() self.swings = self.swings + 1 end
+-- B42: the swing needs the player's BallisticsController (tsk_4). BALLISTICS = nil means the
+-- game has none; updateBallistics makes one when BALLISTICS_ON_UPDATE is set.
+BALLISTICS = {}
+BALLISTICS_ON_UPDATE = nil
+function PLAYER:getBallisticsController() return BALLISTICS end
+function PLAYER:updateBallistics() if BALLISTICS_ON_UPDATE then BALLISTICS = BALLISTICS_ON_UPDATE end end
 function PLAYER:setRunning(v) self.running = v end
 getPlayer = function() return PLAYER end
 `;
@@ -216,6 +222,60 @@ describe('Skills.lua lifecycle', () => {
       cleared: 1,
       aimingAfter: false,
     });
+  });
+
+  it('fight does not swing without a ballistics controller: it fails instead of crashing the game', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ swings: 0, status: 'failed', reason: 'cannot swing: player has no ballistics controller' });
+  });
+
+  it('fight swings once updateBallistics makes the controller', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        BALLISTICS_ON_UPDATE = {}
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ swings: 1, status: 'running' });
+  });
+
+  it('fight does not swing when the game has no getBallisticsController', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        PLAYER.getBallisticsController = nil
+        PLAYER.updateBallistics = nil
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ swings: 0, status: 'failed' });
+  });
+
+  it('an error inside a skill update only fails that skill', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(101.3, 100.5)
+        PLAYER.faceThisObject = function() error('boom') end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local ok = pcall(Skills.update, run, PLAYER, 100)
+        return { ok = ok, status = run.status, hasError = run.reason:find('boom') ~= nil }
+      `),
+    ).toEqual({ ok: true, status: 'failed', hasError: true });
   });
 
   it('fight is done when no zombie is within 3 tiles', () => {
