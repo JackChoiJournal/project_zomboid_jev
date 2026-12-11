@@ -326,7 +326,10 @@ function FIRE.update(run, player, now, nearest)
 
     player:faceThisObject(nearest.zombie)
     player:setIsAiming(true)
-    if not run.aimSince then run.aimSince = now end
+    if not run.aimSince then
+        run.aimSince = now
+        log(string.format('fight: aiming %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
+    end
     local range = FIGHT_GRACE_RADIUS
     local ok, r = pcall(function() return gun:getMaxRange(player) end)
     if ok and r then range = r end
@@ -337,10 +340,16 @@ function FIRE.update(run, player, now, nearest)
         if now - run.aimSince >= FIGHT_BALLISTICS_WAIT_MS then
             return 'next', 'cannot shoot: player has no ballistics controller'
         end
+        if not run.ballisticsWaitLogged then
+            run.ballisticsWaitLogged = true
+            log('fight: waiting for the ballistics controller before shooting')
+        end
         return nil
     end
+    run.ballisticsWaitLogged = nil
     run.lastShotMs = now
     run.reloads = 0
+    log(string.format('fight: firing %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
     -- The game's own attack hook for the attack button: checks the chamber, makes the shot's
     -- noise (which draws zombies) and calls DoAttack. Ammo and racking follow from its events.
     local okShot, err = pcall(ISReloadWeaponAction.attackHook, player, 0, gun)
@@ -401,6 +410,8 @@ function MELEE.update(run, player, now, nearest)
         if not ballisticsReady(player) then
             return 'next', 'cannot swing: player has no ballistics controller'
         end
+        log(string.format('fight: swinging %s at a zombie %.1f tiles away',
+            weapon and weapon:getDisplayName() or 'bare hands', nearest.dist))
         -- The same call the game's own attack hook makes (ISReloadWeaponAction.attackHook).
         local ok, err = pcall(function()
             player:setIsAiming(true)
@@ -430,7 +441,9 @@ local function useKindFrom(run, player, from)
                 log('fight: using ' .. kind .. ' ' .. item:getDisplayName())
                 return true
             end
-            run.whyNot[#run.whyNot + 1] = kind .. ': ' .. tostring(ok and why or item)
+            local whyNot = kind .. ': ' .. tostring(ok and why or item)
+            run.whyNot[#run.whyNot + 1] = whyNot
+            log('fight: skipping ' .. whyNot)
         end
     end
     return false

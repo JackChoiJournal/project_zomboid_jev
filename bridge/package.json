@@ -11,6 +11,7 @@
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
     "cmd": "tsx src/cmd.ts",
+    "deploy": "tsx src/deploy.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

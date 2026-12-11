@@ -8,6 +8,14 @@ local State = require('JevPlays/State')
 local Action = require('JevPlays/Action')
 local Skills = require('JevPlays/Skills')
 
+-- Build.lua is written by `npm run deploy` (bridge/src/deploy.ts) into the deployed copy only:
+-- it returns the git commit, so console.txt shows which code the game really loaded.
+local BUILD = 'dev'
+do
+    local ok, b = pcall(require, 'JevPlays/Build')
+    if ok and type(b) == 'string' and b ~= '' then BUILD = b end
+end
+
 local STATE_FILE = 'JevPlays/state.json'
 local STATE_INTERVAL_MS = 1000
 local ACTION_INTERVAL_MS = 250
@@ -104,7 +112,7 @@ local function onTick()
 end
 
 Events.OnTick.Add(onTick)
-print('[JevPlays] loaded; writing ' .. STATE_FILE .. ' every ' .. STATE_INTERVAL_MS
+print('[JevPlays] loaded build ' .. BUILD .. '; writing ' .. STATE_FILE .. ' every ' .. STATE_INTERVAL_MS
     .. ' ms, reading ' .. Action.FILE .. ' every ' .. ACTION_INTERVAL_MS .. ' ms')
 
 return JevPlays

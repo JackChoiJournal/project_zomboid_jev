@@ -542,6 +542,65 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ kind: 'melee', held: true, swings: 1, shots: 0, status: 'running' });
   });
 
+  // console.txt is the only view into a fight in the real game, so every step must leave a line.
+  const FIGHT_LOG = String.raw`
+    function FIGHT_LOG()
+      local out = {}
+      for _, line in ipairs(LOG) do
+        if string.find(line, '[JevPlays] fight: ', 1, true) then
+          out[#out + 1] = string.sub(line, #'[JevPlays] fight: ' + 1)
+        end
+      end
+      return out
+    end
+  `;
+
+  it('fight logs each step with a gun: aiming, waiting for ballistics, firing', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        HELD = GUN({ chambered = true, ammo = 2 })
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 900)           -- still waiting: logged once only
+        BALLISTICS = {}
+        Skills.update(run, PLAYER, 1000)
+        return FIGHT_LOG()
+      `),
+    ).toEqual([
+      'using firearm Shotgun',
+      'aiming Shotgun at a zombie 2.0 tiles away',
+      'waiting for the ballistics controller before shooting',
+      'firing Shotgun at a zombie 2.0 tiles away',
+    ]);
+  });
+
+  it('fight logs why a kind is skipped and each melee swing', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT()
+        HELD = GUN()
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 100)
+        return FIGHT_LOG()
+      `),
+    ).toEqual([
+      'skipping firearm: no gun with ammo',
+      'equipping Bat',
+      'using melee Bat',
+      'swinging Bat at a zombie 0.8 tiles away',
+    ]);
+  });
+
   it('fight switches to melee when the gun runs dry mid-fight', () => {
     expect(
       runLua(`
@@ -678,6 +737,22 @@ describe('Main.lua command loop', () => {
     ]);
     expect(out.queuedByFlee).toBe(1);
     expect(out.clearedOnInterrupt).toBeGreaterThanOrEqual(1);
+  });
+
+  it('says which build it loaded: the deployed Build.lua, else dev', () => {
+    const loadedLine = `
+      for _, line in ipairs(LOG) do
+        if string.find(line, '[JevPlays] loaded', 1, true) then return line end
+      end
+    `;
+    const dev = runLua(`${LOOP}\n${loadedLine}`) as string;
+    expect(dev).toMatch(/^\[JevPlays\] loaded build dev; writing /);
+    const built = runLua(`
+      package.preload['JevPlays/Build'] = function() return 'abc1234' end
+      ${LOOP}
+      ${loadedLine}
+    `) as string;
+    expect(built).toMatch(/^\[JevPlays\] loaded build abc1234; writing /);
   });
 
   it('runs the first command when there was no action.txt at load', () => {

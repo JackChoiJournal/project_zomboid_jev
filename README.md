@@ -27,7 +27,9 @@
 
 載入存檔後，mod 每 1 秒（真實時間）覆寫一次 `Zomboid/Lua/JevPlays/state.json`，每 250 ms 讀一次 `Zomboid/Lua/JevPlays/action.txt`。遊戲的 `console.txt` 會出現 `[JevPlays] loaded`。
 
-更新 mod 時，把 `mod/JevPlays` 重新複製一次，蓋掉舊的，再重新載入存檔。
+更新 mod 時，在 `bridge/` 跑 `npm run deploy`：它會把 `mod/JevPlays` 複製到 `ZOMBOID_DIR/mods/`，蓋掉舊的，並寫一個 `Build.lua`，裡面是 git commit。
+
+**然後要把遊戲整個關掉（回到桌面）再開。** 遊戲只在啟動時讀 mod 的 Lua；回主選單再載入存檔，跑的還是舊程式。開好後 `console.txt` 會出現 `[JevPlays] loaded build <commit>`，對一下是不是剛部署的那個。
 
 ## 2. 跑 bridge
 
