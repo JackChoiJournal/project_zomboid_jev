@@ -168,6 +168,13 @@ local function isMeleeWeapon(item)
     return instanceof(item, 'HandWeapon') and not item:isBroken() and not item:isAimedFirearm()
 end
 
+local function isRangedWeapon(item)
+    local ok, yes = pcall(function()
+        return instanceof(item, 'HandWeapon') and (item:isRanged() or item:isAimedFirearm())
+    end)
+    return ok and yes
+end
+
 local function bestWeapon(player)
     local items = player:getInventory():getAllEvalRecurse(function(item)
         local ok, yes = pcall(isMeleeWeapon, item)
@@ -207,6 +214,12 @@ function fight.start(run, player)
         run.equip = ISEquipWeaponAction:new(player, best, 50, true, best:isTwoHandWeapon())
         ISTimedActionQueue.add(run.equip)
         log('fight: equipping ' .. best:getDisplayName())
+    elseif not best and held and isRangedWeapon(held) then
+        -- No melee weapon: put the gun away and fight bare-handed. DoAttack with a gun in hand
+        -- takes the firearm path, which is what reached the null BallisticsController (tsk_4).
+        run.equip = ISUnequipAction:new(player, held, 20)
+        ISTimedActionQueue.add(run.equip)
+        log('fight: no melee weapon, putting away ' .. held:getDisplayName())
     end
 end
 
@@ -232,6 +245,9 @@ function fight.update(run, player, now)
         and (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
         and not player:isAttacking() then
         run.lastSwingMs = now
+        if weapon and isRangedWeapon(weapon) then
+            return 'failed', 'cannot swing: a gun is in hand and it could not be put away'
+        end
         if not ballisticsReady(player) then
             return 'failed', 'cannot swing: player has no ballistics controller'
         end

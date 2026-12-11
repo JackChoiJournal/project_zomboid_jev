@@ -265,6 +265,51 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ swings: 0, status: 'failed' });
   });
 
+  it('fight puts a gun away when there is no melee weapon, then swings bare-handed', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = { __class = 'HandWeapon' }
+        function gun:isRanged() return true end
+        function gun:isAimedFirearm() return true end
+        function gun:isBroken() return false end
+        function gun:getDisplayName() return 'JS-2000' end
+        local held = gun
+        PLAYER.getPrimaryHandItem = function() return held end
+        ISUnequipAction = { new = function(self, p, item, t) return { __class = 'ISUnequipAction', item = item } end }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local queued = QUEUE()[1] and QUEUE()[1].__class
+        Skills.update(run, PLAYER, 100)           -- still putting it away: no swing
+        local swingsWhileQueued = PLAYER.swings
+        FINISH_QUEUE(); held = nil                -- the unequip finished
+        Skills.update(run, PLAYER, 200)
+        return { queued = queued, swingsWhileQueued = swingsWhileQueued, swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ queued: 'ISUnequipAction', swingsWhileQueued: 0, swings: 1, status: 'running' });
+  });
+
+  it('fight never swings with a gun still in hand', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = { __class = 'HandWeapon' }
+        function gun:isRanged() return true end
+        function gun:isAimedFirearm() return true end
+        function gun:isBroken() return false end
+        function gun:getDisplayName() return 'JS-2000' end
+        function gun:getMaxRange() return 10 end
+        PLAYER.getPrimaryHandItem = function() return gun end
+        ISUnequipAction = { new = function() return { __class = 'ISUnequipAction' } end }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        FINISH_QUEUE()                            -- dropped without putting the gun away
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ swings: 0, status: 'failed', reason: 'cannot swing: a gun is in hand and it could not be put away' });
+  });
+
   it('an error inside a skill update only fails that skill', () => {
     expect(
       runLua(`
