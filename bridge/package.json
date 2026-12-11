@@ -3,13 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Reads Project Zomboid state written by the JevPlays mod (M1: print it to the terminal).",
+  "description": "Reads Project Zomboid state written by the JevPlays mod and sends it commands (M2: print state, send skills by hand).",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
+    "cmd": "tsx src/cmd.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

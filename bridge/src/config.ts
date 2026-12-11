@@ -5,6 +5,7 @@ import path from 'node:path';
 export interface Config {
   zomboidDir: string;
   stateFile: string;
+  actionFile: string;
   usePolling: boolean;
   pollIntervalMs: number;
 }
@@ -40,6 +41,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     zomboidDir,
     stateFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'state.json'),
+    actionFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'action.txt'),
     usePolling,
     pollIntervalMs,
   };
