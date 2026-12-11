@@ -30,6 +30,8 @@ local FIGHT_AIM_MS = 600         -- aim this long before the first shot
 local FIGHT_SHOT_MS = 1000       -- at most one shot per second
 local FIGHT_BALLISTICS_WAIT_MS = 2000 -- aiming this long with no ballistics controller: give up the gun
 local FIGHT_AFTER_SHOT_MS = 100  -- after a shot, wait this long before racking or reloading
+local FIGHT_MAX_EQUIPS = 2       -- times in a row to take the gun out again before giving it up
+local FIGHT_STOMP_REACH = 0.6   -- the game stomps a zombie on the ground nearer than this (calculateAttackVars)
 local FIGHT_MAX_RELOADS = 4      -- rack/reload attempts in a row without a shot before giving up the gun
 local LOOT_MAX_CANDIDATES = 5
 
@@ -45,19 +47,36 @@ local function queued(action)
     return action ~= nil and ISTimedActionQueue.hasAction(action)
 end
 
---- Is the zombie lying on the ground: fallen, knocked down, or playing dead? A check the game
---- does not answer counts as standing.
+local function asks(z, name)
+    local ok, yes = pcall(function() return z[name](z) end)
+    if ok then return yes end
+    return nil
+end
+
+--- Is the zombie lying on the ground: fallen, knocked down, crawling, or playing dead? A check
+--- the game does not answer counts as standing.
 local function isDown(z)
-    for _, name in ipairs({ 'isOnFloor', 'isProne', 'isKnockedDown', 'isFakeDead' }) do
-        local ok, yes = pcall(function() return z[name](z) end)
-        if ok and yes == true then return true end
+    for _, name in ipairs({ 'isOnFloor', 'isProne', 'isKnockedDown', 'isFakeDead', 'isCrawling' }) do
+        if asks(z, name) == true then return true end
     end
     return false
 end
 Skills.isDown = isDown
 
---- Live zombies on the player's floor within radius: { zombie, dist, dx, dy, down }. Standing
---- ones come first, nearest first; then those on the ground, nearest first (tsk_12).
+--- 'standing'; 'crawler': on the ground and crawling at the player, still able to bite
+--- (IsoZombie.isCrawling, or isCanWalk false: legs gone); or 'helpless': knocked down and not up
+--- yet, or playing dead (isKnockedDown, isOnFloor, isFakeDead) (tsk_13).
+local function zombieKind(z)
+    if not isDown(z) then return 'standing' end
+    if asks(z, 'isFakeDead') == true then return 'helpless' end
+    if asks(z, 'isCrawling') == true or asks(z, 'isCanWalk') == false then return 'crawler' end
+    return 'helpless'
+end
+Skills.zombieKind = zombieKind
+
+--- Live zombies on the player's floor within radius: { zombie, dist, dx, dy, kind, down }.
+--- Standing and crawling zombies come first, nearest first: both can bite. Helpless ones on the
+--- ground come after all of them, nearest first (tsk_12, tsk_13).
 local function zombiesNear(player, radius)
     local px, py, pz = player:getX(), player:getY(), player:getZ()
     local found = {}
@@ -68,12 +87,15 @@ local function zombiesNear(player, radius)
             local dx, dy = z:getX() - px, z:getY() - py
             local dist = math.sqrt(dx * dx + dy * dy)
             if dist <= radius then
-                found[#found + 1] = { zombie = z, dist = dist, dx = dx, dy = dy, down = isDown(z) }
+                local kind = zombieKind(z)
+                found[#found + 1] = { zombie = z, dist = dist, dx = dx, dy = dy, kind = kind,
+                    down = kind ~= 'standing' }
             end
         end
     end
     table.sort(found, function(a, b)
-        if a.down ~= b.down then return not a.down end
+        local ah, bh = a.kind == 'helpless', b.kind == 'helpless'
+        if ah ~= bh then return not ah end
         return a.dist < b.dist
     end)
     return found
@@ -338,6 +360,7 @@ local function aimText(deg)
     return string.format('facing off by %d deg', math.floor(deg + 0.5))
 end
 
+local GROUND = {}   -- attacks on a zombie on the ground; filled in below
 local WEAPONS = {}
 
 -- firearm -----------------------------------------------------------------------------------
@@ -490,7 +513,17 @@ end
 function FIRE.update(run, player, now, nearest)
     local gun = run.gun
     checkPendingShot(run, player, now, false)
-    if player:getPrimaryHandItem() ~= gun then return 'next', 'could not get the gun in hand' end
+    -- A walk left from going after a zombie on the ground (GROUND) would hold up the gun.
+    if queued(run.walk) then ISTimedActionQueue.clear(player) end
+    run.walk, run.walkTo = nil, nil
+    if player:getPrimaryHandItem() ~= gun then
+        -- Put away for a zombie on the ground (GROUND): take it out again, twice at most in a row.
+        run.gunEquips = (run.gunEquips or 0) + 1
+        if run.gunEquips > FIGHT_MAX_EQUIPS then return 'next', 'could not get the gun in hand' end
+        equip(run, player, gun)
+        return nil
+    end
+    run.gunEquips = 0
     if busy(player) then
         -- Reloading or racking: those actions want the gun lowered.
         if run.aimSince then stopAiming(run, player) end
@@ -582,6 +615,7 @@ function FIRE.update(run, player, now, nearest)
             run.tries, gun:getDisplayName(), nearest.dist, aimText(aimError(player, nearest.zombie)),
             roundsText(rounds(gun))))
     end
+    pcall(function() player:setDoShove(false) end)   -- a stomp's shove flag must not turn this into a shove
     attemptAttack(run, player)
 end
 
@@ -677,6 +711,7 @@ function MELEE.update(run, player, now, nearest)
         -- weapon's minimum range), then its attack hook swings (ISReloadWeaponAction.attackHook).
         local ok, err = pcall(function()
             player:setIsAiming(true)
+            player:setDoShove(false)
             player:AttemptAttack(0)
         end)
         if not ok and not run.swingErrorLogged then
@@ -684,6 +719,53 @@ function MELEE.update(run, player, now, nearest)
             log('fight: attack failed: ' .. tostring(err))
         end
     end
+end
+
+-- a zombie on the ground ---------------------------------------------------------------------
+
+--- Crawling and helpless zombies are hit with the best melee weapon carried, or stomped when
+--- there is none: never shot (tsk_13). The gun goes back in hand for the next standing zombie.
+
+local function stomp(run, player, now, nearest)
+    local z = nearest.zombie
+    local zsq = math.floor(z:getX()) .. ',' .. math.floor(z:getY())
+    local psq = math.floor(player:getX()) .. ',' .. math.floor(player:getY())
+    if nearest.dist > FIGHT_STOMP_REACH and zsq ~= psq then
+        walkToward(run, player, nearest)   -- the foot reaches 0.6 tiles: walk onto its square
+        return nil
+    end
+    stopWalking(run, player)
+    player:faceThisObject(z)
+    if (run.lastSwingMs and now - run.lastSwingMs < FIGHT_SWING_MS) or player:isAttacking() then return nil end
+    run.lastSwingMs = now
+    if not ballisticsReady(player) then return 'next', 'cannot stomp: player has no ballistics controller' end
+    log(string.format('fight: stomping a zombie on the ground %.1f tiles away', nearest.dist))
+    -- The shove button's call (IsoPlayer: setDoShove, then AttemptAttack): on a zombie on the
+    -- ground that near, CombatManager.calculateAttackVars aims at the floor, and a shove at the
+    -- floor is a stomp.
+    local ok, err = pcall(function()
+        player:setIsAiming(true)
+        player:setDoShove(true)
+        player:AttemptAttack(0)
+    end)
+    if not ok and not run.stompErrorLogged then
+        run.stompErrorLogged = true
+        log('fight: stomp failed: ' .. tostring(err))
+    end
+    return nil
+end
+
+function GROUND.update(run, player, now, nearest)
+    local okPick, weapon = pcall(MELEE.pick, player)
+    if not okPick then weapon = nil end
+    if not weapon then return stomp(run, player, now, nearest) end
+    if player:getPrimaryHandItem() ~= weapon then
+        stopWalking(run, player)
+        stopAiming(run, player)
+        equip(run, player, weapon)
+        return nil
+    end
+    return MELEE.update(run, player, now, nearest)
 end
 
 -- the skill ---------------------------------------------------------------------------------
@@ -736,18 +818,18 @@ function fight.update(run, player, now)
                 hidden, hidden == 1 and '' or 's'))
         end
     end
-    -- Standing zombies come first in `near`: say when one is taken over a nearer one on the ground.
-    local downNearer = 0
-    if nearest and not nearest.down then
+    -- Zombies that can bite come first in `near`: say when one is taken over nearer helpless ones.
+    local helplessNearer = 0
+    if nearest and nearest.kind ~= 'helpless' then
         for _, zed in ipairs(near) do
-            if zed.down and zed.dist < nearest.dist then downNearer = downNearer + 1 end
+            if zed.kind == 'helpless' and zed.dist < nearest.dist then helplessNearer = helplessNearer + 1 end
         end
     end
-    if downNearer ~= (run.downNearer or 0) then
-        run.downNearer = downNearer
-        if downNearer > 0 then
-            log(string.format('fight: taking the standing zombie %.1f tiles away over %d nearer on the ground',
-                nearest.dist, downNearer))
+    if helplessNearer ~= (run.helplessNearer or 0) then
+        run.helplessNearer = helplessNearer
+        if helplessNearer > 0 then
+            log(string.format('fight: taking the %s zombie %.1f tiles away over %d nearer helpless on the ground',
+                nearest.kind == 'crawler' and 'crawling' or 'standing', nearest.dist, helplessNearer))
         end
     end
     if not nearest then
@@ -757,7 +839,17 @@ function fight.update(run, player, now)
         end
         return 'done', 'no zombie within ' .. Skills.FIGHT_RANGE
     end
-    local status, why = WEAPONS[run.kind].update(run, player, now, nearest)
+    if nearest.kind ~= run.targetKind then
+        run.targetKind = nearest.kind
+        if nearest.kind == 'crawler' then
+            log(string.format('fight: target is a zombie crawling on the ground %.1f tiles away', nearest.dist))
+        elseif nearest.kind == 'helpless' then
+            log(string.format('fight: finishing off a helpless zombie on the ground %.1f tiles away', nearest.dist))
+        end
+    end
+    -- Shots miss zombies on the ground (tsk_12): those get a melee weapon, or the foot.
+    local impl = nearest.down and GROUND or WEAPONS[run.kind]
+    local status, why = impl.update(run, player, now, nearest)
     if status ~= 'next' then return nil end
     log('fight: ' .. run.kind .. ' cannot go on: ' .. tostring(why))
     run.whyNot = { run.kind .. ': ' .. tostring(why) }

@@ -69,7 +69,9 @@ function ZOMBIE(x, y)
   function z:getZ() return 0 end
   -- z.dead: dead; z.down: lying on the ground (IsoGameCharacter.isOnFloor).
   function z:isDead() return self.dead == true end
-  function z:isOnFloor() return self.down == true end
+  function z:isOnFloor() return self.down == true or self.crawling == true end
+  -- z.crawling: a crawler, on the ground and still coming (IsoZombie.isCrawling).
+  function z:isCrawling() return self.crawling == true end
   ZOMBIES[#ZOMBIES + 1] = z
   return z
 end
@@ -149,8 +151,21 @@ function PLAYER:DoAttack() self.swings = self.swings + 1 end
 -- target closer than the gun's minimum range is shoved (no attack hook, so no shot or its
 -- sound); otherwise the attack hook runs. SHOVES counts the shoves.
 SHOVES = 0
+-- The shove button sets doShove before AttemptAttack; a shove at a zombie on the ground is a
+-- stomp. STOMPS counts shoves asked for while a zombie on the ground is nearer than 0.6 tiles.
+STOMPS = 0
+function PLAYER:setDoShove(v) self.doShove = v end
+function PLAYER:isDoShove() return self.doShove == true end
 function PLAYER:AttemptAttack(c)
   local w = HELD
+  if self.doShove then
+    SHOVES = SHOVES + 1
+    for _, z in ipairs(ZOMBIES) do
+      if z.down and math.sqrt((z.x - self.x) ^ 2 + (z.y - self.y) ^ 2) < 0.6 then STOMPS = STOMPS + 1; break end
+    end
+    if w then return self:DoAttack(c) end
+    return false
+  end
   if w and w.isRanged and w:isRanged() then
     local near = nil
     for _, z in ipairs(ZOMBIES) do
@@ -783,9 +798,9 @@ describe('Skills.lua lifecycle', () => {
       'racking Shotgun',
       'aiming Shotgun at a zombie 2.0 tiles away',
       'try 2: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
-      'try 2 did not fire (attackStarted=?, attacking=false, aiming=true, shove=?, canShoot=true, rounds 1)',
+      'try 2 did not fire (attackStarted=?, attacking=false, aiming=true, shove=false, canShoot=true, rounds 1)',
       'try 3: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
-      'try 3 did not fire (attackStarted=?, attacking=false, aiming=false, shove=?, canShoot=true, rounds 1)',
+      'try 3 did not fire (attackStarted=?, attacking=false, aiming=false, shove=false, canShoot=true, rounds 1)',
       'summary: 3 tries, 1 shots went off, 1 hits, rounds 2 -> 1',
     ]);
   });
@@ -1049,12 +1064,12 @@ describe('Skills.lua lifecycle', () => {
   });
 
   // tsk_12: shots missed zombies on the ground, and a fallen zombie was taken before one at hand.
-  it('fight shoots a standing zombie before a nearer one on the ground', () => {
+  it('fight shoots a standing zombie before a nearer helpless one on the ground', () => {
     expect(
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
-        local fallen = ZOMBIE(102.5, 100.5); fallen.down = true   -- 2 tiles, on the ground
+        local fallen = ZOMBIE(102.5, 100.5); fallen.down = true   -- 2 tiles, knocked down
         local standing = ZOMBIE(100.5, 104.5)                      -- 4 tiles, standing
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -1068,7 +1083,7 @@ describe('Skills.lua lifecycle', () => {
       log: [
         'Shotgun holds 3 rounds',
         'using firearm Shotgun',
-        'taking the standing zombie 4.0 tiles away over 1 nearer on the ground',
+        'taking the standing zombie 4.0 tiles away over 1 nearer helpless on the ground',
         'aiming Shotgun at a zombie 4.0 tiles away',
         'try 1: firing Shotgun at a zombie 4.0 tiles away, facing off by 0 deg, 3 rounds',
         'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
@@ -1076,34 +1091,162 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
-  it('fight does not shoot a zombie on the ground; it shoots once the zombie stands', () => {
+  it('a crawler is a threat: taken by distance with standing ones, hit with melee, not shot', () => {
     expect(
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
-        local z = ZOMBIE(103.5, 100.5); z.down = true              -- 3 tiles, on the ground
+        local crawler = ZOMBIE(102.5, 100.5); crawler.crawling = true   -- 2 tiles, crawling
+        ZOMBIE(100.5, 104.5)                                             -- 4 tiles, standing
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local bat = BAT(); INV = { bat }
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local equip = QUEUE()[1]
+        return { shots = SHOTS, kind = Skills.zombieKind(crawler),
+          equipsBat = equip ~= nil and equip.item == bat, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      shots: 0,
+      kind: 'crawler',
+      equipsBat: true,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'target is a zombie crawling on the ground 2.0 tiles away',
+        'equipping Bat',
+      ],
+    });
+  });
+
+  it('a standing zombie nearer than a crawler is taken first', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local crawler = ZOMBIE(104.5, 100.5); crawler.crawling = true   -- 4 tiles, crawling
+        local standing = ZOMBIE(100.5, 102.5)                            -- 2 tiles, standing
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
         Skills.update(run, PLAYER, 800)
-        Skills.update(run, PLAYER, 3000)
-        local held = { shots = SHOTS, aiming = PLAYER.aiming, faced = PLAYER.faced == z, status = run.status }
-        z.down = false                                             -- it gets up
-        Skills.update(run, PLAYER, 3200)
-        return { held = held, shots = SHOTS, log = FIGHT_LOG() }
+        return { faced = PLAYER.faced == standing, shots = SHOTS }
+      `),
+    ).toEqual({ faced: true, shots: 1 });
+  });
+
+  it('helpless zombies on the ground come after standing and crawling ones', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(101.5, 100.5); fallen.down = true          -- 1 tile, knocked down
+        local crawler = ZOMBIE(100.5, 103.5); crawler.crawling = true    -- 3 tiles, crawling
+        ZOMBIE(105.5, 100.5)                                              -- 5 tiles, standing
+        local near = Skills.zombiesNear(PLAYER, 6)
+        local order = {}
+        for _, z in ipairs(near) do order[#order + 1] = z.kind end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        return { order = order, walkTo = walk and { walk.target.x, walk.target.y } }
+      `),
+    ).toEqual({ order: ['crawler', 'standing', 'helpless'], walkTo: [100, 103] });
+  });
+
+  it('with only a helpless zombie left, melee walks up and finishes it off', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(103.5, 100.5); fallen.down = true          -- 3 tiles, knocked down
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        local walkTo = walk and { walk.target.x, walk.target.y }
+        PLAYER.x = 102.7                                                  -- got there: 0.8 tiles
+        Skills.update(run, PLAYER, 300)
+        Skills.update(run, PLAYER, 1200)
+        local swings = PLAYER.swings
+        fallen.dead = true
+        Skills.update(run, PLAYER, 1400)
+        return { walkTo = walkTo, swings = swings, status = run.status, reason = run.reason, log = FIGHT_LOG() }
       `),
     ).toEqual({
-      held: { shots: 0, aiming: true, faced: true, status: 'running' },
+      walkTo: [103, 100],
+      swings: 2,
+      status: 'done',
+      reason: 'no zombie within 6',
+      log: [
+        'skipping firearm: no gun with ammo',
+        'using melee Knife',
+        'finishing off a helpless zombie on the ground 3.0 tiles away',
+        'walking up to a zombie 3.0 tiles away',
+        'swinging Knife at a zombie 0.8 tiles away',
+        'swinging Knife at a zombie 0.8 tiles away',
+      ],
+    });
+  });
+
+  it('with no melee weapon, a zombie on the ground is stomped, not shot; it is shot once it stands', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(103.5, 100.5); z.down = true                    -- 3 tiles, knocked down
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        local walkTo = walk and { walk.target.x, walk.target.y }
+        PLAYER.x = 103.3                                                  -- on its square: 0.2 tiles
+        Skills.update(run, PLAYER, 300)
+        local stomped = { stomps = STOMPS, shots = SHOTS, shoveAfter = PLAYER.doShove }
+        z.down = false; z.x = 105.5                                       -- it gets up, 2.2 tiles off
+        Skills.update(run, PLAYER, 1200)
+        Skills.update(run, PLAYER, 1900)
+        return { walkTo = walkTo, stomped = stomped, shots = SHOTS, shoveAtShot = PLAYER.doShove,
+          log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      walkTo: [103, 100],
+      stomped: { stomps: 1, shots: 0, shoveAfter: true },
       shots: 1,
+      shoveAtShot: false,
       log: [
         'Shotgun holds 3 rounds',
         'using firearm Shotgun',
-        'aiming Shotgun at a zombie 3.0 tiles away',
-        'holding fire: the zombie 3.0 tiles away is on the ground',
-        'try 1: firing Shotgun at a zombie 3.0 tiles away, facing off by 0 deg, 3 rounds',
+        'finishing off a helpless zombie on the ground 3.0 tiles away',
+        'walking up to a zombie 3.0 tiles away',
+        'stomping a zombie on the ground 0.2 tiles away',
+        'aiming Shotgun at a zombie 2.2 tiles away',
+        'try 1: firing Shotgun at a zombie 2.2 tiles away, facing off by 0 deg, 3 rounds',
         'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
       ],
     });
+  });
+
+  it('after a melee weapon was taken out for a zombie on the ground, the gun comes back for a standing one', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(101.3, 100.5); fallen.down = true          -- 0.8 tiles, knocked down
+        local gun = GUN({ chambered = true, ammo = 2 })
+        HELD = gun
+        local bat = BAT(); INV = { bat }
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)                                  -- equips the bat
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 200)                                  -- swings at the fallen one
+        local first = { held = HELD == bat, swings = PLAYER.swings, shots = SHOTS }
+        fallen.dead = true
+        local standing = ZOMBIE(100.5, 104.5)                            -- a standing one, 4 tiles
+        Skills.update(run, PLAYER, 1000)                                 -- takes the gun out again
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 1100)
+        Skills.update(run, PLAYER, 1800)
+        return { first = first, held = HELD == gun, shots = SHOTS, faced = PLAYER.faced == standing,
+          kind = run.kind }
+      `),
+    ).toEqual({ first: { held: true, swings: 1, shots: 0 }, held: true, shots: 1, faced: true, kind: 'firearm' });
   });
 
   it('melee turns from a zombie on the ground to a standing one that walks up', () => {
