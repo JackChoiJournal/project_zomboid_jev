@@ -37,6 +37,8 @@ export const StateSchema = z.object({
     isNight: z.boolean(),
     unlootedContainersNearby: z.number().int().nonnegative(),
   }),
+  // TEST ONLY: the result of the last `npm run cmd -- testkit` since the game loaded.
+  testkit: z.object({ seq: z.number().int().positive(), result: z.string() }).nullish(),
   skill: z.object({
     name: z.enum(['flee', 'fight', 'loot', 'eat', 'wait', 'travel']),
     status: z.enum(['running', 'done', 'failed']),

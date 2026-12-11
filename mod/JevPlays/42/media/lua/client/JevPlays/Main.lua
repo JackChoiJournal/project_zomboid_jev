@@ -2,11 +2,13 @@
 -- Every 1000 ms (real time): write the player's state to Zomboid/Lua/JevPlays/state.json.
 -- Every 250 ms (real time): read Zomboid/Lua/JevPlays/action.txt and start the skill it asks for.
 -- Every tick: move the running skill on.
+-- TEST ONLY: every 250 ms also read Zomboid/Lua/JevPlays/testkit.txt (TestKit.lua).
 
 local Json = require('JevPlays/Json')
 local State = require('JevPlays/State')
 local Action = require('JevPlays/Action')
 local Skills = require('JevPlays/Skills')
+local TestKit = require('JevPlays/TestKit')
 
 -- Build.lua is written by `npm run deploy` (bridge/src/deploy.ts) into the deployed copy only:
 -- it returns the git commit, so console.txt shows which code the game really loaded.
@@ -30,6 +32,9 @@ local JevPlays = {
     -- does not run by itself.
     lastActionSeq = nil,
     run = nil,
+    -- The same for testkit.txt, and the last kit's result, which state.json carries to the bridge.
+    lastTestkitSeq = nil,
+    testkit = nil,
 }
 
 local function logThrottled(key, now, msg)
@@ -45,6 +50,7 @@ local function writeState(player, now)
     JevPlays.seq = JevPlays.seq + 1
     state.seq = JevPlays.seq
     state.ts = now
+    state.testkit = JevPlays.testkit
 
     local text = Json.encode(state)
     -- createIfNull = true, append = false: overwrite the whole file each time.
@@ -86,6 +92,28 @@ local function readAction(player, now)
     handleCommand(player, now, cmd)
 end
 
+local function readTestkit(player)
+    local text = TestKit.readFile()
+    if not text then
+        if JevPlays.lastTestkitSeq == nil then JevPlays.lastTestkitSeq = 0 end
+        return
+    end
+    if JevPlays.lastTestkitSeq == nil then
+        local cmd = TestKit.parse(text, nil)
+        if cmd then
+            JevPlays.lastTestkitSeq = cmd.seq
+            print('[JevPlays] testkit.txt at seq ' .. cmd.seq .. ' (' .. cmd.kit .. ') left from before; waiting for a newer one')
+        end
+        return
+    end
+    local cmd = TestKit.parse(text, JevPlays.lastTestkitSeq)
+    if not cmd then return end
+    JevPlays.lastTestkitSeq = cmd.seq
+    local result = TestKit.run(player, cmd.kit)
+    print('[JevPlays] testkit: ' .. result)
+    JevPlays.testkit = { seq = cmd.seq, result = result }
+end
+
 local function onTick()
     local now = getTimestampMs()
     local player = getPlayer()
@@ -102,6 +130,8 @@ local function onTick()
         JevPlays.lastReadMs = now
         local ok, err = pcall(readAction, player, now)
         if not ok then logThrottled('read', now, 'failed to read action: ' .. tostring(err)) end
+        local okK, errK = pcall(readTestkit, player)
+        if not okK then logThrottled('testkit', now, 'failed to read testkit: ' .. tostring(errK)) end
     end
 
     local ok, err = pcall(Skills.update, JevPlays.run, player, now)

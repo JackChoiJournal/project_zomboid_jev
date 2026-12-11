@@ -76,9 +76,14 @@ const RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
  * file open for reading, so it is retried briefly.
  */
 export async function writeActionFile(file: string, cmd: ActionCommand, retries = 20): Promise<void> {
+  await writeFileAtomic(file, formatAction(cmd), retries);
+}
+
+/** Write text to file.tmp, then rename it over file (retried as above). */
+export async function writeFileAtomic(file: string, text: string, retries = 20): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
-  await writeFile(tmp, formatAction(cmd), 'utf8');
+  await writeFile(tmp, text, 'utf8');
   for (let attempt = 0; ; attempt++) {
     try {
       await rename(tmp, file);

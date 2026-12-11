@@ -6,6 +6,8 @@ export interface Config {
   zomboidDir: string;
   stateFile: string;
   actionFile: string;
+  /** TEST ONLY: where `npm run cmd -- testkit <kit>` writes (testkit.ts). */
+  testkitFile: string;
   usePolling: boolean;
   pollIntervalMs: number;
 }
@@ -42,6 +44,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     zomboidDir,
     stateFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'state.json'),
     actionFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'action.txt'),
+    testkitFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'testkit.txt'),
     usePolling,
     pollIntervalMs,
   };

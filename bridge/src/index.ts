@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { ConfigError, loadConfig } from './config.js';
 import { describeSkillChange, formatState } from './format.js';
+import { describeTestkitChange } from './testkit.js';
 import { watchState } from './watcher.js';
 
 function main() {
@@ -22,6 +23,7 @@ function main() {
   // Half-written files are expected about once in a while; only report repeated problems.
   let skipsInARow = 0;
   let lastSkill: Parameters<typeof describeSkillChange>[0] = null;
+  let lastTestkit: Parameters<typeof describeTestkitChange>[0] = null;
   const watcher = watchState({
     file: config.stateFile,
     usePolling: config.usePolling,
@@ -31,6 +33,9 @@ function main() {
       const change = describeSkillChange(lastSkill, state.skill);
       if (change) console.log(change);
       lastSkill = state.skill;
+      const testkit = describeTestkitChange(lastTestkit, state.testkit);
+      if (testkit) console.log(testkit);
+      lastTestkit = state.testkit;
       console.log(formatState(state));
     },
     onSkip: (result) => {

@@ -243,7 +243,7 @@ function runLua(body: string): unknown {
 describe('mod Lua files', () => {
   it('all compile', () => {
     const files = readdirSync(modDir).filter((f) => f.endsWith('.lua'));
-    expect(files).toEqual(expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'Skills.lua', 'State.lua']));
+    expect(files).toEqual(expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'Skills.lua', 'State.lua', 'TestKit.lua']));
     for (const f of files) {
       const L = lauxlib.luaL_newstate();
       const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(path.join(modDir, f), 'utf8')));
@@ -867,16 +867,18 @@ describe('Skills.lua lifecycle', () => {
   });
 });
 
-describe('Main.lua command loop', () => {
-  // Drives Main.lua's OnTick with a fake clock, an in-memory action.txt and a captured state.json.
-  const LOOP = String.raw`
+// Drives Main.lua's OnTick with a fake clock, in-memory action.txt/testkit.txt and a captured state.json.
+const LOOP_FOR_KIT = String.raw`
     NOW = 0
     getTimestampMs = function() return NOW end
     ACTION = nil
+    TESTKIT = nil
     getFileReader = function(name, create)
-      if ACTION == nil then return nil end
+      local text = ACTION
+      if name == 'JevPlays/testkit.txt' then text = TESTKIT end
+      if text == nil then return nil end
       local lines, i = {}, 0
-      for line in string.gmatch(ACTION, '[^\n]+') do lines[#lines + 1] = line end
+      for line in string.gmatch(text, '[^\n]+') do lines[#lines + 1] = line end
       return { readLine = function() i = i + 1; return lines[i] end, close = function() end }
     end
     STATE = nil
@@ -892,6 +894,9 @@ describe('Main.lua command loop', () => {
       return s
     end
   `;
+
+describe('Main.lua command loop', () => {
+  const LOOP = LOOP_FOR_KIT;
 
   it('ignores a command left from before, then runs, keeps and replaces skills', () => {
     const out = runLua(`
@@ -953,5 +958,152 @@ describe('Main.lua command loop', () => {
       return { skill = SKILL() }
     `) as { skill: string };
     expect(JSON.parse(out.skill)).toEqual({ elapsedSec: 0, name: 'eat', status: 'failed' });
+  });
+});
+
+// TEST ONLY kit (tsk_9): a stand-in inventory that AddItem fills, with the item setters testkit uses.
+const KIT_INV = String.raw`
+  ADDED = {}
+  local function item(fullType)
+    local it = { __class = 'InventoryItem', fullType = fullType, modData = {}, ammo = 3, chambered = false,
+      clip = false, max = 15 }
+    if fullType == 'Base.Pistol' or fullType == 'Base.Revolver' then
+      it.__class = 'HandWeapon'
+      if fullType == 'Base.Revolver' then it.max = 6 end
+    end
+    function it:getModData() return self.modData end
+    function it:getDisplayName() return self.fullType end
+    function it:isAimedFirearm() return self.__class == 'HandWeapon' end
+    function it:setContainsClip(v) self.clip = v end
+    function it:setCurrentAmmoCount(n) self.ammo = n end
+    function it:getCurrentAmmoCount() return self.ammo end
+    function it:getMaxAmmo() return self.max end
+    function it:setRoundChambered(v) self.chambered = v end
+    function it:isRoundChambered() return self.chambered end
+    function it:haveChamber() return self.fullType == 'Base.Pistol' end
+    function it:getContainer() return CONTAINER end
+    return it
+  end
+  CONTAINER = {
+    AddItem = function(_, fullType)
+      if fullType == 'Base.Missing' then return nil end
+      local it = item(fullType)
+      INV[#INV + 1] = it
+      return it
+    end,
+    DoRemoveItem = function(_, it)
+      for i, v in ipairs(INV) do if v == it then table.remove(INV, i); return end end
+    end,
+    getAllEvalRecurse = function(_, f)
+      local out = {}
+      for _, it in ipairs(INV) do if f(it) then out[#out + 1] = it end end
+      return LIST(out)
+    end,
+  }
+  function PLAYER:getInventory() return CONTAINER end
+  function PLAYER:getSecondaryHandItem() return nil end
+  function PLAYER:removeFromHands(it) if HELD == it then HELD = nil end end
+  -- Jack's own bat, unmarked: clear must leave it.
+  OWN = item('Base.BaseballBat')
+  OWN.modData = {}
+  function OWN:getModData() return {} end
+  INV = { OWN }
+  function NAMES()
+    local out = {}
+    for _, it in ipairs(INV) do out[#out + 1] = it.fullType end
+    return out
+  end
+`;
+
+describe('TestKit.lua (test only)', () => {
+  it('parses testkit.txt like action.txt, and testkit is not a skill', () => {
+    expect(
+      runLua(`
+        local TestKit = require('JevPlays/TestKit')
+        local Action = require('JevPlays/Action')
+        local a = TestKit.parse('seq=9\\nkit=all\\n', nil)
+        local _, cut = TestKit.parse('seq=9\\nkit=emp', nil)
+        local _, bad = TestKit.parse('seq=9\\nkit=rocket\\n', nil)
+        local _, stale = TestKit.parse('seq=9\\nkit=gun\\n', 9)
+        local _, asSkill = Action.parse('seq=9\\nskill=testkit\\n', nil)
+        return { a = a, cut = cut, bad = bad, stale = stale, asSkill = asSkill }
+      `),
+    ).toEqual({ a: { seq: 9, kit: 'all' }, cut: 'incomplete', bad: 'incomplete', stale: 'stale', asSkill: 'incomplete' });
+  });
+
+  it('gun adds a loaded, chambered pistol and a box of rounds; emptygun an empty revolver', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      local TestKit = require('JevPlays/TestKit')
+      local gunMsg = TestKit.run(PLAYER, 'gun')
+      local emptyMsg = TestKit.run(PLAYER, 'emptygun')
+      local pistol, revolver = INV[2], INV[4]
+      return { gunMsg = gunMsg, emptyMsg = emptyMsg, names = NAMES(),
+        pistol = { ammo = pistol.ammo, clip = pistol.clip, chambered = pistol.chambered },
+        revolver = { ammo = revolver.ammo, chambered = revolver.chambered },
+        marked = INV[3].modData.JevPlaysTestkit }
+    `);
+    expect(out).toEqual({
+      gunMsg: 'gun added Base.Pistol (16 rounds), Base.Bullets9mmBox',
+      emptyMsg: 'emptygun added Base.Revolver (0 rounds)',
+      names: ['Base.BaseballBat', 'Base.Pistol', 'Base.Bullets9mmBox', 'Base.Revolver'],
+      pistol: { ammo: 15, clip: true, chambered: true },
+      revolver: { ammo: 0, chambered: false },
+      marked: true,
+    });
+  });
+
+  it('all adds every kit; clear takes back only testkit items, out of the hands too', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      local TestKit = require('JevPlays/TestKit')
+      local allMsg = TestKit.run(PLAYER, 'all')
+      local afterAll = NAMES()
+      HELD = INV[2]                                  -- the testkit pistol in hand
+      local clearMsg = TestKit.run(PLAYER, 'clear')
+      local again = TestKit.run(PLAYER, 'clear')
+      return { allMsg = allMsg, afterAll = afterAll, clearMsg = clearMsg, again = again,
+        left = NAMES(), held = HELD == nil }
+    `);
+    expect(out).toEqual({
+      allMsg: 'all added Base.Pistol (16 rounds), Base.Bullets9mmBox, Base.Revolver (0 rounds), Base.BaseballBat',
+      afterAll: ['Base.BaseballBat', 'Base.Pistol', 'Base.Bullets9mmBox', 'Base.Revolver', 'Base.BaseballBat'],
+      clearMsg: 'clear removed 4: Base.Pistol, Base.Bullets9mmBox, Base.Revolver, Base.BaseballBat',
+      again: 'clear removed nothing (no testkit items)',
+      left: ['Base.BaseballBat'],
+      held: true,
+    });
+  });
+
+  it('reports a failure instead of throwing', () => {
+    expect(
+      runLua(`
+        ${KIT_INV}
+        CONTAINER.AddItem = function() error('no room') end
+        return require('JevPlays/TestKit').run(PLAYER, 'melee')
+      `),
+    ).toMatch(/^melee failed: .*no room/);
+  });
+
+  it('Main.lua ignores a testkit.txt left from before, runs a newer one, logs it and puts it in state.json', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${LOOP_FOR_KIT}
+      TESTKIT = 'seq=5\\nkit=melee\\n'
+      STEP(1000)
+      local before = NAMES()
+      TESTKIT = 'seq=6\\nkit=melee\\n'
+      STEP(1000)
+      local line
+      for _, l in ipairs(LOG) do if string.find(l, 'testkit: ', 1, true) then line = l end end
+      return { before = before, after = NAMES(), line = line,
+        state = string.match(STATE, '"testkit":(%b{})'), skill = SKILL() }
+    `) as { before: string[]; after: string[]; line: string; state: string; skill: string };
+    expect(out.before).toEqual(['Base.BaseballBat']);
+    expect(out.after).toEqual(['Base.BaseballBat', 'Base.BaseballBat']);
+    expect(out.line).toBe('[JevPlays] testkit: melee added Base.BaseballBat');
+    expect(JSON.parse(out.state)).toEqual({ seq: 6, result: 'melee added Base.BaseballBat' });
+    // The kit is not a skill: the running skill (wait) is left alone.
+    expect(JSON.parse(out.skill)).toMatchObject({ name: 'wait', status: 'running' });
   });
 });

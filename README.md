@@ -147,6 +147,29 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
   - 在 `console.txt` 找 `failed to read action`，或 `left from before`（存檔載入前就寫好的指令不會執行，再下一次即可）。
 - 角色卡在原地、動作條不動：下 `npm run cmd -- wait` 會清空動作佇列。記下當時的技能和 `console.txt` 的最後幾行 `[JevPlays]`。
 
+## 測試用：把武器放進背包（testkit）
+
+**只給測試用。** testkit 不是技能：它不在技能清單裡，之後接 Jev 時 Jev 也選不到，只能從 bridge 的指令下。
+
+bridge 開著的時候：
+
+```bash
+cd bridge
+npm run cmd -- testkit all     # 或 gun、emptygun、melee、clear
+```
+
+| 組合 | 放進背包的東西 |
+| --- | --- |
+| `gun` | 9mm 手槍（`Base.Pistol`），彈匣裝滿 15 發、膛內 1 發，再加一盒 9mm 子彈（`Base.Bullets9mmBox`） |
+| `emptygun` | 空的左輪（`Base.Revolver`，.357），背包不放對的子彈 |
+| `melee` | 球棒（`Base.BaseballBat`） |
+| `all` | 上面全部 |
+| `clear` | 拿走 testkit 加過的東西，手上拿著的也會拿走 |
+
+- 指令寫進 `Zomboid/Lua/JevPlays/testkit.txt`（寫法跟 `action.txt` 一樣：`seq` 加 1、先寫 tmp 再 rename）。存檔載入前就在的 `testkit.txt` 不會執行。
+- testkit 加的每樣東西都在 modData 做記號（`JevPlaysTestkit`），`clear` 只拿走有記號的，不碰你自己的東西。子彈盒拆開後變成的散裝子彈沒有記號，`clear` 不會拿走。
+- 結果在 `console.txt` 印一行 `[JevPlays] testkit: …`，例如 `[JevPlays] testkit: gun added M9 Pistol (16 rounds), Box of 9x19mm Rounds`；bridge 終端機也印同一行。
+
 ## 開發
 
 ```bash
