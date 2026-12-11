@@ -20,6 +20,22 @@ const STUBS = String.raw`
 math.atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 LOG = {}
 print = function(s) LOG[#LOG + 1] = tostring(s) end
+-- Game events the mod listens to: HANDLERS[name] holds what it added; FIRE_EVENT calls them.
+HANDLERS = {}
+Events = setmetatable({}, { __index = function(t, name)
+  local e = { Add = function(f) HANDLERS[name] = HANDLERS[name] or {}; table.insert(HANDLERS[name], f) end }
+  rawset(t, name, e)
+  return e
+end })
+function FIRE_EVENT(name, ...)
+  for _, f in ipairs(HANDLERS[name] or {}) do f(...) end
+end
+-- Core options: "Pan Camera While Aiming" is on, as in a default install.
+PAN_CAMERA = true
+CORE = {}
+function CORE:getOptionPanCameraWhileAiming() return PAN_CAMERA end
+function CORE:setOptionPanCameraWhileAiming(v) PAN_CAMERA = v end
+getCore = function() return CORE end
 
 local queue = {}
 CLEARED = 0
@@ -98,7 +114,15 @@ function PLAYER:getInventory()
     getItemCountRecurse = function() return LOOSE end,
   }
 end
-function PLAYER:faceThisObject(z) self.faced = z end
+function PLAYER:faceThisObject(z)
+  self.faced = z
+  self.fwd = { x = z:getX() - self.x, y = z:getY() - self.y }
+end
+-- Where the player faces; FACE_MOUSE stands for the game turning the player toward the mouse.
+function PLAYER:getForwardDirection()
+  local f = FACE_MOUSE or self.fwd or { x = 1, y = 0 }
+  return { getX = function() return f.x end, getY = function() return f.y end }
+end
 -- A melee weapon in hand by default (fight fails without one).
 KNIFE = { __class = 'HandWeapon' }
 function KNIFE:isRanged() return false end
@@ -143,6 +167,8 @@ function GUN(o)
   function g:isContainsClip() return self.clip == true end
   function g:getAmmoType() return { getItemKey = function() return 'Base.ShotgunShells' end } end
   function g:getCurrentAmmoCount() return self.ammo end
+  function g:haveChamber() return true end
+  function g:isRoundChambered() return self.chambered end
   function g:getMaxAmmo() return self.max end
   function g:getMaxRange() return 10 end
   function g:isTwoHandWeapon() return true end
@@ -154,9 +180,12 @@ SHOTS = 0
 ISReloadWeaponAction = {
   canShoot = function(_, g) return g.chambered end,
   canRack = function(g) return not g.chambered and g.ammo > 0 end,
-  attackHook = function(_, _, g)
+  -- DUD = true: the game takes the attack but no shot goes off (seen in console.txt, tsk_7).
+  attackHook = function(p, _, g)
     SHOTS = SHOTS + 1
+    if DUD then return end
     g.chambered = false
+    FIRE_EVENT('OnWeaponSwingHitPoint', p, g)
   end,
   BeginAutomaticReload = function(_, g)
     local n = math.min(LOOSE, g.max - g.ammo)
@@ -572,11 +601,105 @@ describe('Skills.lua lifecycle', () => {
         return FIGHT_LOG()
       `),
     ).toEqual([
+      'Shotgun holds 3 rounds',
       'using firearm Shotgun',
       'aiming Shotgun at a zombie 2.0 tiles away',
       'waiting for the ballistics controller before shooting',
-      'firing Shotgun at a zombie 2.0 tiles away',
+      'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 3 rounds',
+      'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
     ]);
+  });
+
+  it('fight keeps the camera on the player: pan-while-aiming is off while it runs, then put back', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = GUN({ chambered = true, ammo = 2 })
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local during = { pan = PAN_CAMERA, aiming = PLAYER.aiming }
+        Skills.update(run, PLAYER, 21000)          -- times out
+        local after = { pan = PAN_CAMERA, status = run.status }
+        -- A person who turned the option off keeps it off.
+        PAN_CAMERA = false
+        local run2 = Skills.start('fight', PLAYER, 0, 2)
+        Skills.update(run2, PLAYER, 100)
+        Skills.stop(run2, PLAYER, 200)
+        return { during = during, after = after, offStaysOff = PAN_CAMERA }
+      `),
+    ).toEqual({ during: { pan: false, aiming: true }, after: { pan: true, status: 'failed' }, offStaysOff: false });
+  });
+
+  it('fight puts the camera setting back when it fails at once', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = nil
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        return { status = run.status, pan = PAN_CAMERA }
+      `),
+    ).toEqual({ status: 'failed', pan: true });
+  });
+
+  it('fight logs whether each shot went off, where the player faced, and the rounds before and after', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 1 })
+        HELD = gun
+        local z = ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)            -- try 1 goes off
+        FIRE_EVENT('OnHitZombie', z, PLAYER, nil, gun)
+        Skills.update(run, PLAYER, 800)            -- empty chamber: rack
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 900)            -- aim again
+        DUD = true
+        FACE_MOUSE = { x = 0, y = 1 }              -- the game turned the player to the mouse
+        Skills.update(run, PLAYER, 1500)           -- try 2: the game takes it, nothing fires
+        Skills.update(run, PLAYER, 2000)           -- not 1.5 s yet: no verdict
+        local early = #FIGHT_LOG()
+        Skills.update(run, PLAYER, 3000)           -- 1.5 s: did not fire; try 3 starts
+        Skills.stop(run, PLAYER, 3100)             -- try 3 is still unanswered: said at the end
+        local log = FIGHT_LOG()
+        table.insert(log, 1, early)
+        return log
+      `),
+    ).toEqual([
+      9,
+      'Shotgun holds 2 rounds',
+      'using firearm Shotgun',
+      'aiming Shotgun at a zombie 2.0 tiles away',
+      'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 2 rounds',
+      'try 1 went off: shot 1, facing off by 0 deg, 1 rounds left',
+      'hit a zombie with Shotgun (hit 1)',
+      'racking Shotgun',
+      'aiming Shotgun at a zombie 2.0 tiles away',
+      'try 2: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
+      'try 2 did not fire (attackStarted=?, attacking=false, aiming=?, shove=?, canShoot=true, rounds 1)',
+      'try 3: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
+      'try 3 did not fire (attackStarted=?, attacking=false, aiming=?, shove=?, canShoot=true, rounds 1)',
+      'summary: 3 tries, 1 shots went off, 1 hits, rounds 2 -> 1',
+    ]);
+  });
+
+  it('fight ignores shots and hits that are not its own', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 1 })
+        FIRE_EVENT('OnWeaponSwingHitPoint', PLAYER, gun)   -- no fight running
+        FIRE_EVENT('OnHitZombie', ZOMBIE(1, 1), PLAYER, nil, gun)
+        HELD = gun
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        FIRE_EVENT('OnWeaponSwingHitPoint', PLAYER, KNIFE) -- a swing, not a shot
+        FIRE_EVENT('OnHitZombie', ZOMBIE(2, 2), {}, nil, gun) -- somebody else's hit
+        return { shots = run.shots, hits = run.hits }
+      `),
+    ).toEqual({ shots: 0, hits: 0 });
   });
 
   it('fight logs why a kind is skipped and each melee swing', () => {

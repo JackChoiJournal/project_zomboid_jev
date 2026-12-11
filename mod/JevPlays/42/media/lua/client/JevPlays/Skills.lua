@@ -229,6 +229,54 @@ local function stopAiming(run, player)
     pcall(function() player:setIsAiming(false) end)
 end
 
+-- While the player aims, the game pans the camera toward the mouse cursor when the option
+-- "Pan Camera While Aiming" is on (PlayerCamera.update reads IsoPlayer.isAiming,
+-- Core.getOptionPanCameraWhileAiming and Mouse.getXA/getYA). fight aims with the mouse left
+-- wherever the person put it, often outside the game window, so the view ran off (tsk_7).
+-- fight turns the option off while it runs and puts the person's own setting back at the end.
+-- Only the setting in memory changes; nothing is written to options.ini.
+local cameraSetting = nil -- the person's setting while fight holds the camera, else nil
+local function holdCamera()
+    if cameraSetting ~= nil then return end
+    local ok, on = pcall(function() return getCore():getOptionPanCameraWhileAiming() end)
+    if not ok then return end
+    cameraSetting = on == true
+    if cameraSetting then
+        pcall(function() getCore():setOptionPanCameraWhileAiming(false) end)
+    end
+end
+local function releaseCamera()
+    if cameraSetting == nil then return end
+    if cameraSetting then
+        pcall(function() getCore():setOptionPanCameraWhileAiming(true) end)
+    end
+    cameraSetting = nil
+end
+Skills.releaseCamera = releaseCamera
+
+--- Degrees between where the player faces and where the zombie is (0 = straight at it), or nil.
+--- While aiming, the game turns the player toward the mouse reticle every frame
+--- (IsoPlayer.updateInternal2 sets the forward direction from getAimVector), which can undo
+--- faceThisObject; this number shows in console.txt whether a shot was pointed at the zombie.
+local function aimError(player, zombie)
+    local ok, deg = pcall(function()
+        local f = player:getForwardDirection()
+        local want = math.atan2(zombie:getY() - player:getY(), zombie:getX() - player:getX())
+        local a = want - math.atan2(f:getY(), f:getX())
+        while a > math.pi do a = a - 2 * math.pi end
+        while a < -math.pi do a = a + 2 * math.pi end
+        return math.abs(a) * 180 / math.pi
+    end)
+    if ok and type(deg) == 'number' then return deg end
+    return nil
+end
+Skills.aimError = aimError
+
+local function aimText(deg)
+    if not deg then return 'facing unknown' end
+    return string.format('facing off by %d deg', math.floor(deg + 0.5))
+end
+
 local WEAPONS = {}
 
 -- firearm -----------------------------------------------------------------------------------
@@ -288,13 +336,60 @@ function FIRE.pick(player)
     return nil, 'no gun with ammo'
 end
 
+--- Rounds the gun holds: in the tube or magazine plus one in the chamber. nil if unreadable.
+local function rounds(gun)
+    local ok, n = pcall(function()
+        local c = gun:getCurrentAmmoCount()
+        if gun:haveChamber() and gun:isRoundChambered() then c = c + 1 end
+        return c
+    end)
+    if ok and type(n) == 'number' then return n end
+    return nil
+end
+Skills.rounds = rounds
+
+local function roundsText(n)
+    if n == nil then return '?' end
+    return tostring(n)
+end
+
+-- How long after asking for a shot to wait for the game to fire it before saying it did not.
+local FIGHT_SHOT_CHECK_MS = 1500
+
+--- A shot asked for with attackHook that the game has not fired: after FIGHT_SHOT_CHECK_MS
+--- (or at once with `force`), log that it did not go off and what the player was doing.
+local function checkPendingShot(run, player, now, force)
+    local p = run.pendingShot
+    if not p then return end
+    if run.shots > p.shotsBefore then run.pendingShot = nil; return end
+    if not force and now - p.at < FIGHT_SHOT_CHECK_MS then return end
+    run.pendingShot = nil
+    local function flag(f)
+        local ok, v = pcall(f)
+        if not ok then return '?' end
+        return tostring(v)
+    end
+    log(string.format('fight: try %d did not fire (attackStarted=%s, attacking=%s, aiming=%s, shove=%s, '
+        .. 'canShoot=%s, rounds %s)', p.try,
+        flag(function() return player:isAttackStarted() end),
+        flag(function() return player:isAttacking() end),
+        flag(function() return player:isAiming() end),
+        flag(function() return player:isDoShove() end),
+        flag(function() return ISReloadWeaponAction.canShoot(player, run.gun) end),
+        roundsText(rounds(run.gun))))
+end
+
 function FIRE.begin(run, player, gun)
     run.gun, run.aimSince, run.lastShotMs, run.reloads = gun, nil, nil, 0
+    run.tries, run.shots, run.hits = run.tries or 0, run.shots or 0, run.hits or 0
+    run.roundsAtStart = rounds(gun)
+    log('fight: ' .. gun:getDisplayName() .. ' holds ' .. roundsText(run.roundsAtStart) .. ' rounds')
     if player:getPrimaryHandItem() ~= gun then equip(run, player, gun) end
 end
 
 function FIRE.update(run, player, now, nearest)
     local gun = run.gun
+    checkPendingShot(run, player, now, false)
     if player:getPrimaryHandItem() ~= gun then return 'next', 'could not get the gun in hand' end
     if busy(player) then
         -- Reloading or racking: those actions want the gun lowered.
@@ -349,9 +444,18 @@ function FIRE.update(run, player, now, nearest)
     run.ballisticsWaitLogged = nil
     run.lastShotMs = now
     run.reloads = 0
-    log(string.format('fight: firing %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
+    -- A try still unanswered is reported before the next one starts.
+    checkPendingShot(run, player, now, true)
+    player:faceThisObject(nearest.zombie)
+    run.tries = run.tries + 1
+    run.target = nearest.zombie
+    run.pendingShot = { at = now, try = run.tries, shotsBefore = run.shots }
+    log(string.format('fight: try %d: firing %s at a zombie %.1f tiles away, %s, %s rounds',
+        run.tries, gun:getDisplayName(), nearest.dist, aimText(aimError(player, nearest.zombie)),
+        roundsText(rounds(gun))))
     -- The game's own attack hook for the attack button: checks the chamber, makes the shot's
-    -- noise (which draws zombies) and calls DoAttack. Ammo and racking follow from its events.
+    -- noise (which draws zombies) and calls DoAttack. Ammo and racking follow from its events;
+    -- onShotFired below says whether the shot really went off.
     local okShot, err = pcall(ISReloadWeaponAction.attackHook, player, 0, gun)
     if not okShot and not run.shotErrorLogged then
         run.shotErrorLogged = true
@@ -451,6 +555,9 @@ end
 
 function fight.start(run, player)
     run.whyNot = {}
+    run.tries, run.shots, run.hits = 0, 0, 0
+    Skills.fightRun = run
+    holdCamera()
     if not useKindFrom(run, player, 1) then
         return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
     end
@@ -477,6 +584,46 @@ end
 
 function fight.stop(run, player)
     pcall(function() player:setIsAiming(false) end)
+    releaseCamera()
+    if Skills.fightRun == run then Skills.fightRun = nil end
+    if run.gun then
+        pcall(checkPendingShot, run, player, 0, true)
+        log(string.format('fight: summary: %d tries, %d shots went off, %d hits, rounds %s -> %s',
+            run.tries or 0, run.shots or 0, run.hits or 0,
+            roundsText(run.roundsAtStart), roundsText(rounds(run.gun))))
+    end
+end
+
+-- The game fires OnWeaponSwingHitPoint when a shot really goes off (ISReloadWeaponAction.onShoot
+-- takes the round on the same event; it is added before this file loads, so the count read
+-- here is after the shot) and OnHitZombie for each zombie a weapon hits.
+local function onShotFired(player, weapon)
+    local run = Skills.fightRun
+    if not run or run.status ~= 'running' or not run.gun then return end
+    if player ~= getPlayer() or not weapon or not isFirearm(weapon) then return end
+    run.shots = run.shots + 1
+    local try = run.pendingShot and run.pendingShot.try or run.tries
+    run.pendingShot = nil
+    local deg = run.target and aimError(player, run.target) or nil
+    log(string.format('fight: try %d went off: shot %d, %s, %s rounds left',
+        try, run.shots, aimText(deg), roundsText(rounds(weapon))))
+end
+Skills.onShotFired = onShotFired
+
+local function onHitZombie(zombie, wielder, bodyPart, weapon)
+    local run = Skills.fightRun
+    if not run or run.status ~= 'running' or wielder ~= getPlayer() then return end
+    run.hits = (run.hits or 0) + 1
+    local dead = false
+    pcall(function() dead = zombie:isDead() or zombie:getHealth() <= 0 end)
+    log(string.format('fight: hit a zombie with %s (hit %d%s)',
+        weapon and weapon:getDisplayName() or 'bare hands', run.hits, dead and ', it is down' or ''))
+end
+Skills.onHitZombie = onHitZombie
+
+if Events then
+    if Events.OnWeaponSwingHitPoint then Events.OnWeaponSwingHitPoint.Add(onShotFired) end
+    if Events.OnHitZombie then Events.OnHitZombie.Add(onHitZombie) end
 end
 
 ----------------------------------------------------------------------------------------------
