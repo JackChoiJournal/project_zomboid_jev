@@ -138,6 +138,10 @@ HELD = KNIFE
 function PLAYER:getPrimaryHandItem() return HELD end
 function PLAYER:isAttacking() return false end
 function PLAYER:setIsAiming(v) self.aiming = v end
+-- SWINGING = true: the swing animation still plays. The game's isAiming() is then true whatever
+-- setIsAiming said (IsoGameCharacter.isAiming reads isPerformingHostileAnimation).
+SWINGING = false
+function PLAYER:isAiming() return SWINGING or self.aiming == true end
 function PLAYER:DoAttack() self.swings = self.swings + 1 end
 -- B42: the swing needs the player's BallisticsController (tsk_4). BALLISTICS = nil means the
 -- game has none; updateBallistics makes one when BALLISTICS_ON_UPDATE is set.
@@ -631,6 +635,68 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ during: { pan: false, aiming: true }, after: { pan: true, status: 'failed' }, offStaysOff: false });
   });
 
+  it('fight that ends mid-swing keeps the camera setting off until the swing is over', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)            -- swings
+        SWINGING = true
+        z.x = 200                                  -- the hit put it down: no zombie within 3
+        Skills.update(run, PLAYER, 3100)
+        local ended = { status = run.status, pan = PAN_CAMERA }
+        Skills.update(run, PLAYER, 3300)           -- the swing still plays
+        local midSwing = PAN_CAMERA
+        SWINGING = false
+        Skills.update(run, PLAYER, 3500)           -- swing over
+        local camLine
+        for _, line in ipairs(LOG) do
+          if string.find(line, 'camera:', 1, true) then camLine = line end
+        end
+        return { ended = ended, midSwing = midSwing, after = PAN_CAMERA, line = camLine }
+      `),
+    ).toEqual({
+      ended: { status: 'done', pan: false },
+      midSwing: false,
+      after: true,
+      line: '[JevPlays] camera: pan-while-aiming setting put back 400 ms after the fight ended (player stopped aiming)',
+    });
+  });
+
+  it('fight puts the camera setting back after 5 s even if the player still aims', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        SWINGING = true
+        Skills.stop(run, PLAYER, 1000)
+        local wait = Skills.start('wait', PLAYER, 1000, 2)
+        Skills.update(wait, PLAYER, 5900)
+        local before = PAN_CAMERA
+        Skills.update(wait, PLAYER, 6000)
+        return { before = before, after = PAN_CAMERA }
+      `),
+    ).toEqual({ before: false, after: true });
+  });
+
+  it("a new fight while the setting waits to go back keeps the person's setting", () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        SWINGING = true
+        Skills.stop(run, PLAYER, 1000)
+        local run2 = Skills.start('fight', PLAYER, 1000, 2)
+        Skills.update(run2, PLAYER, 5000)          -- held again: no 5 s release from fight 1
+        local during = PAN_CAMERA
+        SWINGING = false
+        Skills.update(run2, PLAYER, 5100)          -- no zombie: fight 2 ends, not aiming
+        return { during = during, after = PAN_CAMERA }
+      `),
+    ).toEqual({ during: false, after: true });
+  });
+
   it('fight puts the camera setting back when it fails at once', () => {
     expect(
       runLua(`
@@ -679,9 +745,9 @@ describe('Skills.lua lifecycle', () => {
       'racking Shotgun',
       'aiming Shotgun at a zombie 2.0 tiles away',
       'try 2: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
-      'try 2 did not fire (attackStarted=?, attacking=false, aiming=?, shove=?, canShoot=true, rounds 1)',
+      'try 2 did not fire (attackStarted=?, attacking=false, aiming=true, shove=?, canShoot=true, rounds 1)',
       'try 3: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
-      'try 3 did not fire (attackStarted=?, attacking=false, aiming=?, shove=?, canShoot=true, rounds 1)',
+      'try 3 did not fire (attackStarted=?, attacking=false, aiming=false, shove=?, canShoot=true, rounds 1)',
       'summary: 3 tries, 1 shots went off, 1 hits, rounds 2 -> 1',
     ]);
   });

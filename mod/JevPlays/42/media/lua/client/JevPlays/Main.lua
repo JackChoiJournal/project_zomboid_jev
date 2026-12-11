@@ -89,7 +89,10 @@ end
 local function onTick()
     local now = getTimestampMs()
     local player = getPlayer()
-    if not player or player:isDead() then return end
+    if not player or player:isDead() then
+        pcall(Skills.restoreCamera) -- a fight that held the camera will not end now
+        return
+    end
 
     if not JevPlays.run then
         JevPlays.run = Skills.start('wait', player, now, nil)

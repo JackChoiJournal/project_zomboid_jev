@@ -235,8 +235,17 @@ end
 -- wherever the person put it, often outside the game window, so the view ran off (tsk_7).
 -- fight turns the option off while it runs and puts the person's own setting back at the end.
 -- Only the setting in memory changes; nothing is written to options.ini.
-local cameraSetting = nil -- the person's setting while fight holds the camera, else nil
+--
+-- The end of a fight is not the end of aiming: IsoGameCharacter.isAiming() stays true while
+-- the swing animation plays (isPerformingHostileAnimation), whatever setIsAiming(false) says.
+-- A fight often ends on the hit, mid-swing; putting the option back then panned the view to
+-- the mouse for the rest of the swing and back (tsk_8). So the setting goes back only once
+-- the player has stopped aiming, checked every tick, or after CAMERA_RELEASE_MAX_MS.
+local CAMERA_RELEASE_MAX_MS = 5000
+local cameraSetting = nil  -- the person's setting while fight holds the camera, else nil
+local releaseSince = nil   -- when the fight that held it ended, while waiting to put it back
 local function holdCamera()
+    releaseSince = nil
     if cameraSetting ~= nil then return end
     local ok, on = pcall(function() return getCore():getOptionPanCameraWhileAiming() end)
     if not ok then return end
@@ -245,14 +254,32 @@ local function holdCamera()
         pcall(function() getCore():setOptionPanCameraWhileAiming(false) end)
     end
 end
-local function releaseCamera()
+--- Put the person's setting back now.
+local function restoreCamera()
     if cameraSetting == nil then return end
     if cameraSetting then
         pcall(function() getCore():setOptionPanCameraWhileAiming(true) end)
     end
-    cameraSetting = nil
+    cameraSetting, releaseSince = nil, nil
 end
-Skills.releaseCamera = releaseCamera
+Skills.restoreCamera = restoreCamera
+--- Every tick: once a fight has ended, put the setting back when the player no longer aims.
+local function settleCamera(player, now)
+    if cameraSetting == nil or releaseSince == nil then return end
+    local ok, aiming = pcall(function() return player:isAiming() end)
+    local waited = now - releaseSince
+    if ok and aiming == true and waited < CAMERA_RELEASE_MAX_MS then return end
+    restoreCamera()
+    log(string.format('camera: pan-while-aiming setting put back %d ms after the fight ended (%s)',
+        waited, (ok and aiming == true) and 'still aiming' or 'player stopped aiming'))
+end
+Skills.settleCamera = settleCamera
+--- A fight ended: put the setting back as soon as the player stops aiming.
+local function releaseCamera(player, now)
+    if cameraSetting == nil then return end
+    releaseSince = now
+    settleCamera(player, now)
+end
 
 --- Degrees between where the player faces and where the zombie is (0 = straight at it), or nil.
 --- While aiming, the game turns the player toward the mouse reticle every frame
@@ -584,7 +611,7 @@ end
 
 function fight.stop(run, player)
     pcall(function() player:setIsAiming(false) end)
-    releaseCamera()
+    releaseCamera(player, run.endMs or 0)
     if Skills.fightRun == run then Skills.fightRun = nil end
     if run.gun then
         pcall(checkPendingShot, run, player, 0, true)
@@ -825,6 +852,7 @@ end
 
 --- Move a running skill on: check its end conditions and timeout.
 function Skills.update(run, player, now)
+    settleCamera(player, now)
     if run.status ~= 'running' then return end
     local limit = Skills.TIMEOUT_MS[run.name]
     if limit and now - run.startMs > limit then
@@ -843,10 +871,10 @@ end
 function Skills.stop(run, player, now)
     if run.status ~= 'running' then return end
     local impl = IMPL[run.name]
+    run.endMs = now
     if impl.stop then pcall(impl.stop, run, player) end
     run.status = 'failed'
     run.reason = 'interrupted'
-    run.endMs = now
     pcall(ISTimedActionQueue.clear, player)
     log('skill ' .. run.name .. ' interrupted after ' .. math.floor((now - run.startMs) / 1000) .. ' s')
 end
