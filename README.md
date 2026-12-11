@@ -100,7 +100,7 @@ npm run cmd -- flee     # 或 fight、loot、eat、wait
 | 技能 | 做什麼 | 什麼時候結束 |
 | --- | --- | --- |
 | `flee` | 開跑，往殭屍的反方向找 10–15 格外可以站的格子，用遊戲尋路走過去 | 抵達（`done`）、20 格內沒有殭屍（`done`）、超過 15 秒（`failed`） |
-| `fight` | 照 `Skills.WEAPON_ORDER`（預設 `{'firearm','melee'}`，在 `Skills.lua` 開頭）依序試：有子彈（或能換彈）的槍就裝備、瞄準最近的殭屍開槍，沒子彈先換彈，換不了改用近戰武器揮擊；都沒有才 `failed: no usable weapon (...)` | 3 格內沒有殭屍（`done`）、超過 20 秒（`failed`） |
+| `fight` | 照 `Skills.WEAPON_ORDER`（預設 `{'firearm','melee'}`，在 `Skills.lua` 開頭）依序試：有子彈（或能換彈）的槍就裝備、瞄準 6 格內最近的殭屍開槍，沒子彈先換彈，換不了改用近戰武器：殭屍在武器打不到的地方就用遊戲尋路走過去，打得到才揮擊；都沒有才 `failed: no usable weapon (...)`。範圍是 `Skills.FIGHT_RANGE`（預設 6，在 `Skills.lua` 開頭） | 6 格內沒有殭屍（`done`）、超過 20 秒（`failed`） |
 | `loot` | 走到 8 格內最近、還沒搜過的容器，把食物、飲料、近戰武器拿進背包 | 搜完一個容器（`done`，記進已搜清單）、走不到（`failed`）、超過 30 秒（`failed`） |
 | `eat` | 口渴比飢餓高就喝，否則吃背包裡最能降低飢餓的食物 | 吃喝動作做完（`done`）、背包沒有可吃喝的東西或動作沒開始（`failed`）、超過 60 秒（`failed`） |
 | `wait` | 什麼都不做 | 收到新指令 |
@@ -126,7 +126,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 | 技能 | 情境 | 下指令 | 該看到 |
 | --- | --- | --- | --- |
 | `flee` | 讓 1–3 隻殭屍走到 10 格內 | `npm run cmd -- flee` | 角色往殭屍的反方向跑開；15 秒內出現 `[skill] flee: running -> done`（或逾時 `failed`）。|
-| `fight` | 手上或背包裡有槍（有子彈）或近戰武器，殭屍在 3 格內 | `npm run cmd -- fight` | 有槍：角色舉槍瞄準、開槍，沒子彈會換彈或上膛；槍不能用就換近戰武器揮擊。殭屍倒地或離開 3 格後 `done`，最多 20 秒。槍聲會引來附近的殭屍。|
+| `fight` | 手上或背包裡有槍（有子彈）或近戰武器，殭屍在 6 格內（用 testkit 拿武器，見下一節） | `npm run cmd -- fight` | 有槍：角色舉槍瞄準、開槍，沒子彈會換彈或上膛；槍不能用就換近戰武器。近戰：殭屍打不到時角色先走過去，打得到才揮擊。殭屍倒地或離開 6 格後 `done`，最多 20 秒。槍聲會引來附近的殭屍。|
 | `loot` | 站在有櫃子、冰箱的屋子裡，`containers` 大於 0 | `npm run cmd -- loot` | 角色走到最近的容器，把食物、飲料、武器拿進背包，`food`／`drink` 數字增加；`done` 後 `containers` 少 1。再下一次會去下一個容器。|
 | `eat` | 背包裡有食物或水瓶 | `npm run cmd -- eat` | 角色開始吃或喝，`hun` 或 `thi` 下降；動作做完後 `done`。背包空的時候立刻 `failed`。|
 | `wait` | 任何技能跑到一半 | `npm run cmd -- wait` | 原本的動作停下，`[skill] ... -> wait/running`。|
@@ -135,6 +135,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 
 最沒把握、要特別看的兩點：
 - `fight`：近戰用 `DoAttack(0)` 揮擊；開槍呼叫遊戲自己的攻擊 hook `ISReloadWeaponAction.attackHook`，換彈用遊戲按 R 的 `BeginAutomaticReload`，上膛用 `ISRackFirearm`。開槍前會先瞄準 0.6 秒，等遊戲建好 BallisticsController；2 秒內沒建好就放棄槍改用近戰。如果角色只瞄準不開槍，回報這一點。
+- `fight` 近戰走近：用 `ISWalkToTimedAction` 走到殭屍那一格，進到武器範圍就停下來揮。殭屍移動超過 1.5 格會重新尋路。如果角色站著不走，或走到旁邊還不揮，回報這一點。
 - `flee`：mod 每個 tick 設定跑步。如果角色用走的不是用跑的，回報這一點。
 
 卡住時看哪裡：

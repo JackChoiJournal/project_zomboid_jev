@@ -14,15 +14,17 @@ local Skills = {}
 -- out of ammo). Kinds: 'firearm', 'melee'. Change the order here to prefer melee.
 Skills.WEAPON_ORDER = { 'firearm', 'melee' }
 
+-- fight's range in tiles: it goes after the nearest zombie within this, aims a gun at it, walks up
+-- to it with a melee weapon, and is done when none is left within it.
+Skills.FIGHT_RANGE = 6
+
 -- Real-time limits from the plan. eat has none in the plan; 60 s only keeps it from hanging.
 Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000 }
 
 local FLEE_SAFE_RADIUS = 20
 local FLEE_MIN_DIST, FLEE_MAX_DIST = 10, 15
 local FLEE_MAX_TRIES = 4
-local FIGHT_RADIUS = 3
-local FIGHT_GRACE_MS = 3000      -- a zombie within 6 tiles at the start is still coming: wait for it
-local FIGHT_GRACE_RADIUS = 6
+local FIGHT_REWALK_DIST = 1.5    -- re-path a melee walk when the zombie has moved this far from its target
 local FIGHT_SWING_MS = 800       -- at most one swing per 0.8 s
 local FIGHT_AIM_MS = 600         -- aim this long before the first shot
 local FIGHT_SHOT_MS = 1000       -- at most one shot per second
@@ -165,9 +167,10 @@ end
 -- fight: use a weapon on the nearest zombie, trying the kinds in Skills.WEAPON_ORDER in turn.
 --   firearm: equip a gun that can fire or be reloaded, aim at the nearest zombie and shoot;
 --            rack or reload with the game's own actions when it is empty.
---   melee:   equip the best melee weapon, face the nearest zombie and swing.
+--   melee:   equip the best melee weapon; walk up to the nearest zombie (the game's own
+--            ISWalkToTimedAction) until it is in the weapon's reach, then face it and swing.
 -- A kind that cannot be used, or stops being usable (out of ammo), hands over to the next kind.
--- Ends: no zombie within 3, or 20 s. Fails at once when no kind has a usable weapon.
+-- Ends: no zombie within Skills.FIGHT_RANGE, or 20 s. Fails at once when no kind has a usable weapon.
 
 local fight = {}
 
@@ -452,7 +455,7 @@ function FIRE.update(run, player, now, nearest)
         run.aimSince = now
         log(string.format('fight: aiming %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
     end
-    local range = FIGHT_GRACE_RADIUS
+    local range = Skills.FIGHT_RANGE
     local ok, r = pcall(function() return gun:getMaxRange(player) end)
     if ok and r then range = r end
     if nearest.dist > range then return nil end
@@ -520,12 +523,35 @@ end
 
 function MELEE.begin(run, player, item)
     run.lastSwingMs = nil
+    run.walk, run.walkTo = nil, nil
     stopAiming(run, player)
     if player:getPrimaryHandItem() ~= item then equip(run, player, item) end
 end
 
+--- Walk toward the zombie with the game's own walk action. A walk still going on is kept unless
+-- the zombie has moved FIGHT_REWALK_DIST from where it was headed; then it is re-pathed.
+local function walkToward(run, player, nearest)
+    local z = nearest.zombie
+    local zx, zy = z:getX(), z:getY()
+    if queued(run.walk) and run.walkTo then
+        local dx, dy = zx - run.walkTo.x, zy - run.walkTo.y
+        if dx * dx + dy * dy < FIGHT_REWALK_DIST * FIGHT_REWALK_DIST then return end
+        ISTimedActionQueue.clear(player)
+    end
+    local sq = getCell():getGridSquare(math.floor(zx), math.floor(zy), math.floor(z:getZ()))
+    if not sq then return end
+    run.walk = ISWalkToTimedAction:new(player, sq)
+    run.walkTo = { x = zx, y = zy }
+    ISTimedActionQueue.add(run.walk)
+    log(string.format('fight: walking up to a zombie %.1f tiles away', nearest.dist))
+end
+
+local function stopWalking(run, player)
+    if queued(run.walk) then ISTimedActionQueue.clear(player) end
+    run.walk, run.walkTo = nil, nil
+end
+
 function MELEE.update(run, player, now, nearest)
-    player:faceThisObject(nearest.zombie)
     local weapon = player:getPrimaryHandItem()
     -- DoAttack with a gun in hand takes the firearm path (tsk_4): never swing one.
     if weapon and isRangedWeapon(weapon) then return 'next', 'cannot swing: a gun is in hand' end
@@ -534,8 +560,13 @@ function MELEE.update(run, player, now, nearest)
         local ok, r = pcall(function() return weapon:getMaxRange(player) end)
         if ok and r then range = r end
     end
-    if nearest.dist <= range + 0.3
-        and (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
+    if nearest.dist > range + 0.3 then
+        walkToward(run, player, nearest)   -- out of reach: walk up to it rather than swing at air
+        return nil
+    end
+    stopWalking(run, player)
+    player:faceThisObject(nearest.zombie)
+    if (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
         and not player:isAttacking() then
         run.lastSwingMs = now
         if not ballisticsReady(player) then
@@ -592,14 +623,9 @@ end
 
 function fight.update(run, player, now)
     if queued(run.equip) then return nil end
-    local zeds = zombiesNear(player, FIGHT_GRACE_RADIUS)
-    local nearest = zeds[1]
-    if not nearest or (nearest.dist > FIGHT_RADIUS and now - run.startMs >= FIGHT_GRACE_MS) then
-        return 'done', 'no zombie within 3'
-    end
-    if nearest.dist > FIGHT_RADIUS and run.kind ~= 'firearm' then
-        player:faceThisObject(nearest.zombie)   -- still coming: wait for it
-        return nil
+    local nearest = zombiesNear(player, Skills.FIGHT_RANGE)[1]
+    if not nearest then
+        return 'done', 'no zombie within ' .. Skills.FIGHT_RANGE
     end
     local status, why = WEAPONS[run.kind].update(run, player, now, nearest)
     if status ~= 'next' then return nil end

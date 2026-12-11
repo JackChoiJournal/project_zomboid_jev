@@ -476,7 +476,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
-        local z = ZOMBIE(105.5, 100.5)            -- 5 tiles: outside 3, inside the gun's range
+        local z = ZOMBIE(105.5, 100.5)            -- 5 tiles: inside the fight range and the gun's range
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
@@ -643,7 +643,7 @@ describe('Skills.lua lifecycle', () => {
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)            -- swings
         SWINGING = true
-        z.x = 200                                  -- the hit put it down: no zombie within 3
+        z.x = 200                                  -- the hit put it down: no zombie within 6
         Skills.update(run, PLAYER, 3100)
         local ended = { status = run.status, pan = PAN_CAMERA }
         Skills.update(run, PLAYER, 3300)           -- the swing still plays
@@ -843,15 +843,48 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ ok: true, status: 'failed', hasError: true });
   });
 
-  it('fight is done when no zombie is within 3 tiles', () => {
+  it('fight is done when no zombie is within Skills.FIGHT_RANGE (6) tiles', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ZOMBIE(107, 100.5)                         -- 6.5 tiles: outside the range
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
-        return { status = run.status, reason = run.reason }
+        return { range = Skills.FIGHT_RANGE, status = run.status, reason = run.reason }
       `),
-    ).toEqual({ status: 'done', reason: 'no zombie within 3' });
+    ).toEqual({ range: 6, status: 'done', reason: 'no zombie within 6' });
+  });
+
+  it('melee walks up to a zombie 4-6 tiles away, then stops walking and swings', () => {
+    const out = runLua(`
+      local Skills = require('JevPlays/Skills')
+      local z = ZOMBIE(105.5, 100.5)             -- 5 tiles; the knife reaches 1.0
+      local run = Skills.start('fight', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 100)
+      local walk = QUEUE()[1]
+      local first = { status = run.status, kind = run.kind, swings = PLAYER.swings,
+        walking = walk ~= nil and walk.__class == 'ISWalkToTimedAction',
+        target = walk and { walk.target:getX(), walk.target:getY() } }
+      Skills.update(run, PLAYER, 300)            -- still walking, zombie where it was: same walk
+      local kept = QUEUE()[1] == walk and #QUEUE() == 1
+      z.x, z.y = 103.5, 102.5                    -- it moved 2.8 tiles: walk to where it is now
+      Skills.update(run, PLAYER, 500)
+      local rewalk = QUEUE()[1]
+      local repathed = rewalk ~= walk and { rewalk.target:getX(), rewalk.target:getY() }
+      PLAYER.x, PLAYER.y = 103.5, 101.7          -- the walk got there: 0.8 tiles, in reach
+      local clearedBefore = CLEARED
+      Skills.update(run, PLAYER, 700)
+      return { first = first, kept = kept, repathed = repathed, swings = PLAYER.swings,
+        stoppedWalk = CLEARED > clearedBefore, faced = PLAYER.faced == z }
+    `);
+    expect(out).toEqual({
+      first: { status: 'running', kind: 'melee', swings: 0, walking: true, target: [105, 100] },
+      kept: true,
+      repathed: [103, 102],
+      swings: 1,
+      stoppedWalk: true,
+      faced: true,
+    });
   });
 
   it('stop interrupts a running skill and clears the queue', () => {
