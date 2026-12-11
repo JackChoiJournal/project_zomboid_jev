@@ -65,6 +65,22 @@ local function zombiesNear(player, radius)
 end
 Skills.zombiesNear = zombiesNear
 
+--- Can the player see the zombie and get to it in a straight line? The game's own checks:
+--- IsoGameCharacter.CanSee (LosUtil.lineClear: walls and closed doors block the view) and
+--- LosUtil.lineClearCollide (walls, windows and closed doors block the way). A check the game
+--- does not answer is passed, so a missing one never hides every zombie.
+local function canSeeAndReach(player, z)
+    local okSee, sees = pcall(function() return player:CanSee(z) end)
+    if okSee and sees == false then return false end
+    local okWay, blocked = pcall(function()
+        return LosUtil.lineClearCollide(math.floor(z:getX()), math.floor(z:getY()), math.floor(z:getZ()),
+            math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ()), false)
+    end)
+    if okWay and blocked == true then return false end
+    return true
+end
+Skills.canSeeAndReach = canSeeAndReach
+
 local function distTo(player, sq)
     local dx, dy = sq:getX() + 0.5 - player:getX(), sq:getY() + 0.5 - player:getY()
     return math.sqrt(dx * dx + dy * dy)
@@ -386,7 +402,7 @@ end
 -- How long after asking for a shot to wait for the game to fire it before saying it did not.
 local FIGHT_SHOT_CHECK_MS = 1500
 
---- A shot asked for with attackHook that the game has not fired: after FIGHT_SHOT_CHECK_MS
+--- A shot asked for (AttemptAttack) that the game has not fired: after FIGHT_SHOT_CHECK_MS
 --- (or at once with `force`), log that it did not go off and what the player was doing.
 local function checkPendingShot(run, player, now, force)
     local p = run.pendingShot
@@ -407,6 +423,45 @@ local function checkPendingShot(run, player, now, force)
         flag(function() return player:isDoShove() end),
         flag(function() return ISReloadWeaponAction.canShoot(player, run.gun) end),
         roundsText(rounds(run.gun))))
+end
+
+--- Why the game would not take an attack now, or nil when it would. The same checks the game
+--- makes before an attack button press becomes an attack: IsoPlayer's input loop (CanAttack,
+--- getRecoilDelay and getMeleeDelay at 0) and CombatManager.pressedAttack (not already
+--- attacking, isWeaponReady). A check the game does not have is passed.
+local function attackBlocker(player)
+    local function is(f)
+        local ok, v = pcall(f)
+        if not ok then return nil end
+        return v
+    end
+    if is(function() return player:isAttackStarted() end) == true then return 'an attack is still going on' end
+    if is(function() return player:CanAttack() end) == false then return 'the game says the player cannot attack yet' end
+    local recoil = is(function() return player:getRecoilDelay() end)
+    if type(recoil) == 'number' and recoil > 0 then return 'recoil' end
+    local melee = is(function() return player:getMeleeDelay() end)
+    if type(melee) == 'number' and melee > 0 then return 'shove delay' end
+    if is(function() return player:isWeaponReady() end) == false then return 'the gun is not ready in hand' end
+    return nil
+end
+Skills.attackBlocker = attackBlocker
+
+--- The gun's minimum range: a target closer than this is shoved, not shot. nil if unreadable.
+local function gunMinRange(gun)
+    local ok, r = pcall(function() return gun:getMinRange() end)
+    if ok and type(r) == 'number' then return r end
+    return nil
+end
+
+--- Attack the way the attack button does: IsoLivingCharacter.AttemptAttack works out the attack
+--- (CombatManager.calculateAttackVars: shove when the target is too close), then calls the
+--- game's attack hook (ISReloadWeaponAction.attackHook), which plays the shot only for a shot.
+local function attemptAttack(run, player)
+    local ok, err = pcall(function() player:AttemptAttack(0) end)
+    if not ok and not run.shotErrorLogged then
+        run.shotErrorLogged = true
+        log('fight: attack failed: ' .. tostring(err))
+    end
 end
 
 function FIRE.begin(run, player, gun)
@@ -472,6 +527,18 @@ function FIRE.update(run, player, now, nearest)
         return nil
     end
     run.ballisticsWaitLogged = nil
+    -- The game only takes the attack button when the player can attack right now (IsoPlayer's
+    -- input loop: CanAttack, no recoil or melee delay; CombatManager.pressedAttack: the gun
+    -- model ready). Asking any other time played the shot's sound with no shot (tsk_11).
+    local notYet = attackBlocker(player)
+    if notYet then
+        if run.waitingFor ~= notYet then
+            run.waitingFor = notYet
+            log('fight: waiting to shoot: ' .. notYet)
+        end
+        return nil
+    end
+    run.waitingFor = nil
     run.lastShotMs = now
     run.reloads = 0
     -- A try still unanswered is reported before the next one starts.
@@ -479,18 +546,18 @@ function FIRE.update(run, player, now, nearest)
     player:faceThisObject(nearest.zombie)
     run.tries = run.tries + 1
     run.target = nearest.zombie
-    run.pendingShot = { at = now, try = run.tries, shotsBefore = run.shots }
-    log(string.format('fight: try %d: firing %s at a zombie %.1f tiles away, %s, %s rounds',
-        run.tries, gun:getDisplayName(), nearest.dist, aimText(aimError(player, nearest.zombie)),
-        roundsText(rounds(gun))))
-    -- The game's own attack hook for the attack button: checks the chamber, makes the shot's
-    -- noise (which draws zombies) and calls DoAttack. Ammo and racking follow from its events;
-    -- onShotFired below says whether the shot really went off.
-    local okShot, err = pcall(ISReloadWeaponAction.attackHook, player, 0, gun)
-    if not okShot and not run.shotErrorLogged then
-        run.shotErrorLogged = true
-        log('fight: shot failed: ' .. tostring(err))
+    local minRange = gunMinRange(gun)
+    if minRange and nearest.dist < minRange then
+        -- CombatManager.calculateAttackVars turns an attack on a target this close into a shove.
+        log(string.format('fight: try %d: zombie %.1f tiles away is inside %s\'s %.2f-tile minimum range: '
+            .. 'the game shoves it instead of shooting', run.tries, nearest.dist, gun:getDisplayName(), minRange))
+    else
+        run.pendingShot = { at = now, try = run.tries, shotsBefore = run.shots }
+        log(string.format('fight: try %d: firing %s at a zombie %.1f tiles away, %s, %s rounds',
+            run.tries, gun:getDisplayName(), nearest.dist, aimText(aimError(player, nearest.zombie)),
+            roundsText(rounds(gun))))
     end
+    attemptAttack(run, player)
 end
 
 -- melee -------------------------------------------------------------------------------------
@@ -623,8 +690,24 @@ end
 
 function fight.update(run, player, now)
     if queued(run.equip) then return nil end
-    local nearest = zombiesNear(player, Skills.FIGHT_RANGE)[1]
+    -- Only zombies the player can see and walk to: never one behind a wall, door or window (tsk_11).
+    local near, nearest, hidden = zombiesNear(player, Skills.FIGHT_RANGE), nil, 0
+    for _, zed in ipairs(near) do
+        if canSeeAndReach(player, zed.zombie) then nearest = zed; break end
+        hidden = hidden + 1
+    end
+    if hidden ~= (run.hidden or 0) then
+        run.hidden = hidden
+        if hidden > 0 then
+            log(string.format('fight: passing over %d nearer zombie%s behind a wall, door or window',
+                hidden, hidden == 1 and '' or 's'))
+        end
+    end
     if not nearest then
+        if #near > 0 then
+            return 'done', string.format('no zombie within %d that the player can see and reach (%d behind a wall, door or window)',
+                Skills.FIGHT_RANGE, #near)
+        end
         return 'done', 'no zombie within ' .. Skills.FIGHT_RANGE
     end
     local status, why = WEAPONS[run.kind].update(run, player, now, nearest)

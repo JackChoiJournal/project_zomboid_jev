@@ -143,6 +143,41 @@ function PLAYER:setIsAiming(v) self.aiming = v end
 SWINGING = false
 function PLAYER:isAiming() return SWINGING or self.aiming == true end
 function PLAYER:DoAttack() self.swings = self.swings + 1 end
+-- The game's attack button (IsoLivingCharacter.AttemptAttack), reduced: with a gun in hand a
+-- target closer than the gun's minimum range is shoved (no attack hook, so no shot or its
+-- sound); otherwise the attack hook runs. SHOVES counts the shoves.
+SHOVES = 0
+function PLAYER:AttemptAttack(c)
+  local w = HELD
+  if w and w.isRanged and w:isRanged() then
+    local near = nil
+    for _, z in ipairs(ZOMBIES) do
+      local d = math.sqrt((z.x - self.x) ^ 2 + (z.y - self.y) ^ 2)
+      if not near or d < near then near = d end
+    end
+    if near and near < w:getMinRange() then
+      SHOVES = SHOVES + 1
+      return self:DoAttack(c)
+    end
+    return ISReloadWeaponAction.attackHook(self, c, w)
+  end
+  return self:DoAttack(c)
+end
+-- NOT_READY: what attackBlocker reads, e.g. { recoil = 1 } or { ready = false }.
+NOT_READY = {}
+function PLAYER:getRecoilDelay() return NOT_READY.recoil or 0 end
+function PLAYER:isWeaponReady() return NOT_READY.ready ~= false end
+-- Line of sight and the way to a zombie. z.hidden: a wall or closed door between (cannot see it);
+-- z.walled: something in the way, e.g. a window (can see it, cannot walk to it).
+function PLAYER:CanSee(z) return not z.hidden end
+LosUtil = {
+  lineClearCollide = function(x1, y1)
+    for _, z in ipairs(ZOMBIES) do
+      if (z.hidden or z.walled) and math.floor(z.x) == x1 and math.floor(z.y) == y1 then return true end
+    end
+    return false
+  end,
+}
 -- B42: the swing needs the player's BallisticsController (tsk_4). BALLISTICS = nil means the
 -- game has none; updateBallistics makes one when BALLISTICS_ON_UPDATE is set.
 BALLISTICS = {}
@@ -175,6 +210,7 @@ function GUN(o)
   function g:isRoundChambered() return self.chambered end
   function g:getMaxAmmo() return self.max end
   function g:getMaxRange() return 10 end
+  function g:getMinRange() return 0.61 end
   function g:isTwoHandWeapon() return true end
   function g:getDisplayName() return self.name end
   return g
@@ -853,6 +889,129 @@ describe('Skills.lua lifecycle', () => {
         return { range = Skills.FIGHT_RANGE, status = run.status, reason = run.reason }
       `),
     ).toEqual({ range: 6, status: 'done', reason: 'no zombie within 6' });
+  });
+
+  // tsk_11: a zombie behind a closed door, a wall or a window is not a target.
+  it('fight passes over a nearer zombie behind a closed door and shoots the one it can see', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local door = ZOMBIE(102.5, 100.5); door.hidden = true   -- 2 tiles, behind a closed door
+        local seen = ZOMBIE(100.5, 104.5)                        -- 4 tiles, in the open
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { faced = PLAYER.faced == seen, shots = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      faced: true,
+      shots: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'passing over 1 nearer zombie behind a wall, door or window',
+        'aiming Shotgun at a zombie 4.0 tiles away',
+        'try 1: firing Shotgun at a zombie 4.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('melee walks to the zombie it can reach, not the nearer one behind a window', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local win = ZOMBIE(102.5, 100.5); win.walled = true     -- seen through a window, no way to it
+        ZOMBIE(100.5, 104.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        return { status = run.status, walkTo = walk and { walk.target.x, walk.target.y } }
+      `),
+    ).toEqual({ status: 'running', walkTo: [100, 104] });
+  });
+
+  it('fight is done when the only zombies within 6 are behind a closed door or a wall', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local a = ZOMBIE(102.5, 100.5); a.hidden = true
+        local b = ZOMBIE(100.5, 103.5); b.walled = true
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { status = run.status, reason = run.reason, shots = SHOTS, aiming = PLAYER.aiming == true }
+      `),
+    ).toEqual({
+      status: 'done',
+      reason: 'no zombie within 6 that the player can see and reach (2 behind a wall, door or window)',
+      shots: 0,
+      aiming: false,
+    });
+  });
+
+  // tsk_11: the gun's sound with no shot came from calling the attack hook for an attack the game
+  // then turned into a shove (zombie inside the gun's minimum range) or did not take at all.
+  it('fight lets the game shove a zombie inside the gun minimum range: no shot, no shot sound', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(101.0, 100.5)                       -- 0.5 tiles: inside the 0.61-tile minimum range
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { hooks = SHOTS, shoves = SHOVES, chambered = HELD.chambered, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      hooks: 0,
+      shoves: 1,
+      chambered: true,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 0.5 tiles away',
+        "try 1: zombie 0.5 tiles away is inside Shotgun's 0.61-tile minimum range: the game shoves it instead of shooting",
+      ],
+    });
+  });
+
+  it('fight does not ask for a shot while the game would not take one (recoil, gun not ready)', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(102.5, 100.5)
+        HELD = GUN({ chambered = true, ammo = 2 })
+        NOT_READY = { recoil = 1 }
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 900)           -- still waiting: logged once
+        NOT_READY = { ready = false }
+        Skills.update(run, PLAYER, 1000)
+        local before = SHOTS
+        NOT_READY = {}
+        Skills.update(run, PLAYER, 1100)
+        return { before = before, after = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      before: 0,
+      after: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 2.0 tiles away',
+        'waiting to shoot: recoil',
+        'waiting to shoot: the gun is not ready in hand',
+        'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
   });
 
   it('melee walks up to a zombie 4-6 tiles away, then stops walking and swings', () => {
