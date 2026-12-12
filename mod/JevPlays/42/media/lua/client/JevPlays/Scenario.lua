@@ -124,7 +124,7 @@ end
 
 ----------------------------------------------------------------------------------------------
 -- Judging: plain Lua on what was seen, so it is tested outside the game.
--- obs = { status, reason, secs, kind, shots, shotHits, stomps, walked, hits = { role, ... },
+-- obs = { status, reason, secs, kind, shots, shotHits, stomps, walked, standingFirst, hits = { role, ... },
 --         meleeHits, alive = { role = true }, all dead = nothing in alive }
 
 local function count(t)
@@ -160,6 +160,7 @@ local function facts(obs)
         obs.shotHits or 0, #(obs.hits or {}), obs.stomps or 0)
     if (obs.shoves or 0) > 0 then parts[#parts + 1] = string.format('gun shoves %d', obs.shoves) end
     if obs.hits and #obs.hits > 0 then parts[#parts + 1] = 'first hit ' .. obs.hits[1] end
+    if obs.standingFirst then parts[#parts + 1] = 'took a standing zombie in the swing first' end
     if obs.walked then parts[#parts + 1] = 'walked' end
     local alive = {}
     for role in pairs(obs.alive or {}) do alive[#alive + 1] = role end
@@ -210,7 +211,12 @@ local EXPECT = {
     end,
     crawler = function(o)
         if not o.hits or #o.hits == 0 then return 'hit nothing' end
-        if o.hits[1] ~= 'crawler' then return 'hit the ' .. o.hits[1] .. ' zombie before the nearer crawler' end
+        -- A standing zombie after the player that walks into the swing is taken first on purpose:
+        -- the game's swing would go to it anyway (a4e21f3, tsk_32). Only then may it come first.
+        if o.hits[1] ~= 'crawler' and not (o.hits[1] == 'standing' and o.standingFirst) then
+            return 'hit the ' .. o.hits[1] .. ' zombie before the nearer crawler'
+        end
+        if not hitRole(o, 'crawler') then return 'never hit the crawler' end
         -- tsk_15: this passed with the crawler still alive; fight finishes off what is on the ground.
         if o.status ~= 'done' then return 'expected done' end
         if count(o.alive) > 0 then return 'done while a zombie is still alive' end
@@ -832,6 +838,7 @@ local function observe(run, fightRun, now)
     obs.kind = fightRun.kind
     obs.shots, obs.shotHits, obs.stomps = fightRun.shots or 0, fightRun.shotHits or 0, fightRun.stomps or 0
     obs.shoves = fightRun.shoves or 0
+    obs.standingFirst = fightRun.standingFirst
     obs.alive = {}
     -- A zombie that died is taken out of the cell's zombie list (it becomes a corpse): one no longer
     -- in it counts as dead whatever its old object says.

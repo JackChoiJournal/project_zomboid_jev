@@ -31,6 +31,14 @@ local FLEE_MAX_TRIES = 4
 local FIGHT_REWALK_DIST = 1.5    -- re-path a melee walk when the zombie has moved this far from its target
 local FIGHT_SWING_MS = 800       -- at most one swing per 0.8 s
 local FIGHT_GROUND_REACH_MARGIN = 0.1 -- swing at a zombie on the ground from this far inside reach
+-- The game's swing takes a standing zombie over any on the ground when the standing one is in the
+-- swing's arc and its nearest bone inside reach (CombatManager.calcValidTargets: bestStanding;
+-- isMeleeAttackRange adds 0.2 while it lunges). Bones stick out up to ~0.3 from the zombie's
+-- point, so a standing zombie within reach + this margin may already be the game's target.
+local FIGHT_STANDING_BONE_MARGIN = 0.5
+local FIGHT_ARC_DOT = 0.7          -- the bat's arc is dot >= 0.75 (MinAngle); a little wider here
+local FIGHT_FLOOR_ARC_DOT = 0.5    -- zombies on the ground: MinAngle / 1.5
+local FIGHT_HOLD_MS = 2000         -- longest hold of a swing at a standing zombie (see holdForGround)
 local FIGHT_AIM_MS = 600         -- aim this long before the first shot
 local FIGHT_SHOT_MS = 1000       -- at most one shot per second
 local FIGHT_BALLISTICS_WAIT_MS = 2000 -- aiming this long with no ballistics controller: give up the gun
@@ -165,15 +173,47 @@ local function ignoreProneRange()
     return nil
 end
 
---- The nearest standing zombie in `near` that makes the game's swing pass over zombies on the
---- ground: after somebody (zombie.target), within the ignore-prone range, nothing in the way.
-local function standingInIgnoreProneRange(player, near)
-    local range = ignoreProneRange()
-    if not range then return nil end
+--- Cosine of the angle between two offsets from the player (1: same way).
+local function dotOf(a, b)
+    local la = math.sqrt(a.dx * a.dx + a.dy * a.dy)
+    local lb = math.sqrt(b.dx * b.dx + b.dy * b.dy)
+    if la < 0.01 or lb < 0.01 then return 1 end
+    return (a.dx * b.dx + a.dy * b.dy) / (la * lb)
+end
+
+--- Reach of the melee weapon in hand: max range x range mod (IsoGameCharacter.isMeleeAttackRange),
+--- or 1.0 with none.
+local function meleeReach(player)
+    local weapon = player:getPrimaryHandItem()
+    local range = 1.0
+    if weapon and instanceof(weapon, 'HandWeapon') and not weapon:isRanged() then
+        local ok, r = pcall(function() return weapon:getMaxRange(player) end)
+        if ok and r then range = r end
+        local okMod, mod = pcall(function() return weapon:getRangeMod(player) end)
+        if okMod and type(mod) == 'number' and mod > 0 then range = range * mod end
+    end
+    return range
+end
+
+--- The nearest standing zombie in `near` that the game's swing at `target` (on the ground) would
+--- go to instead, and why: 'ignore-prone' when it is after somebody (zombie.target), within the
+--- ignore-prone range and nothing is in the way (CombatManager.shouldIgnoreProneZombies); 'reach'
+--- when it is after somebody, in the swing's arc toward the target and within reach plus its
+--- bones (calcValidTargets takes any hittable standing zombie over one on the ground).
+local function standingGameTakes(player, near, target, reach)
+    local proneRange = ignoreProneRange()
     for _, zed in ipairs(near) do
-        if zed.kind == 'standing' and zed.dist <= range then
-            local okT, target = pcall(function() return zed.zombie:getTarget() end)
-            if okT and target ~= nil and canSeeAndReach(player, zed.zombie) then return zed end
+        if zed.kind == 'standing' then
+            local why
+            if proneRange and zed.dist <= proneRange then
+                why = 'ignore-prone'
+            elseif zed.dist <= reach + FIGHT_STANDING_BONE_MARGIN and dotOf(zed, target) >= FIGHT_ARC_DOT then
+                why = 'reach'
+            end
+            if why then
+                local okT, chasing = pcall(function() return zed.zombie:getTarget() end)
+                if okT and chasing ~= nil and canSeeAndReach(player, zed.zombie) then return zed, why end
+            end
         end
     end
     return nil
@@ -1172,6 +1212,31 @@ local function stopWalking(run, player)
     run.walk, run.walkTo = nil, nil
 end
 
+--- Should the swing at this standing zombie wait? While a zombie on the ground lies nearer, inside
+--- reach and in the swing's arc, the game's swing goes to the floor and hits that one instead
+--- (CombatManager.isProneTargetBetter, or the standing one not yet hittable: tsk_32, a swing at
+--- a standing zombie 1.1 tiles away hit the one lying at the player's feet). Wait for the
+--- standing one to come nearer than it, FIGHT_HOLD_MS at most per zombie.
+local function holdForGround(run, standing, reach, now)
+    -- Taken over one on the ground because the game's swing would go to it: no wait.
+    if run.proneIgnoredFor == standing.zombie then return false end
+    local ground
+    for _, zed in ipairs(run.near or {}) do
+        if zed.down and zed.dist <= reach + 0.1 and zed.dist <= standing.dist + 0.2
+            and dotOf(zed, standing) >= FIGHT_FLOOR_ARC_DOT then
+            ground = zed
+            break
+        end
+    end
+    if not ground then return false end
+    if run.holdFor ~= standing.zombie then
+        run.holdFor, run.holdSinceMs = standing.zombie, now
+        log(string.format('fight: holding the swing at the standing zombie %.1f tiles away: one on the ground '
+            .. '%.1f tiles away is nearer and inside reach, and the game would hit that one', standing.dist, ground.dist))
+    end
+    return now - run.holdSinceMs < FIGHT_HOLD_MS
+end
+
 function MELEE.update(run, player, now, nearest)
     local weapon = player:getPrimaryHandItem()
     -- DoAttack with a gun in hand takes the firearm path (tsk_4): never swing one.
@@ -1194,6 +1259,7 @@ function MELEE.update(run, player, now, nearest)
     end
     stopWalking(run, player)
     player:faceThisObject(nearest.zombie)
+    if not nearest.down and holdForGround(run, nearest, range, now) then return nil end
     if (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
         and not player:isAttacking() then
         run.lastSwingMs = now
@@ -1386,17 +1452,27 @@ function fight.update(run, player, now)
                 hidden, hidden == 1 and '' or 's'))
         end
     end
+    run.near = near
     -- While a standing zombie that is after somebody is this near, the game's swing passes over
     -- every zombie on the ground (CombatManager.shouldIgnoreProneZombies, the "ignore prone
-    -- zombie range" option): take that one first, or every swing at the crawler hits nothing.
+    -- zombie range" option, or calcValidTargets taking a hittable standing zombie first): take
+    -- that one first, or every swing at the crawler hits nothing (tsk_32: six swings at a crawler
+    -- 0.8 tiles away hit nothing while a standing zombie stood just past 1.5 tiles in front).
     if nearest and nearest.down and run.kind then
-        local standing = standingInIgnoreProneRange(player, near)
+        local standing, why = standingGameTakes(player, near, nearest, meleeReach(player))
         if standing then
             if run.proneIgnoredFor ~= standing.zombie then
                 run.proneIgnoredFor = standing.zombie
-                log(string.format('fight: a standing zombie %.1f tiles away is inside the game\'s %.1f-tile '
-                    .. 'ignore-prone range: taking it before the one on the ground', standing.dist,
-                    ignoreProneRange()))
+                run.standingFirst = true
+                if why == 'ignore-prone' then
+                    log(string.format('fight: a standing zombie %.1f tiles away is inside the game\'s %.1f-tile '
+                        .. 'ignore-prone range: taking it before the one on the ground', standing.dist,
+                        ignoreProneRange()))
+                else
+                    log(string.format('fight: a standing zombie %.1f tiles away is in front and inside the '
+                        .. 'swing\'s reach: the game would hit it, so taking it before the one on the ground',
+                        standing.dist))
+                end
             end
             nearest = standing
         end
@@ -1477,7 +1553,14 @@ local function onHitZombie(zombie, wielder, bodyPart, weapon)
     run.hits = (run.hits or 0) + 1
     local dead = false
     pcall(function() dead = zombie:isDead() or zombie:getHealth() <= 0 end)
-    log(string.format('fight: hit a zombie with %s (hit %d%s)',
+    local what, dist = 'a', ''
+    pcall(function()
+        local kind = zombieKind(zombie)
+        what = kind == 'standing' and 'a standing' or (kind == 'crawler' and 'a crawling' or 'a helpless')
+        local dx, dy = zombie:getX() - wielder:getX(), zombie:getY() - wielder:getY()
+        dist = string.format(' %.1f tiles away', math.sqrt(dx * dx + dy * dy))
+    end)
+    log(string.format('fight: hit %s zombie%s with %s (hit %d%s)', what, dist,
         weapon and weapon:getDisplayName() or 'bare hands', run.hits, dead and ', it is down' or ''))
 end
 Skills.onHitZombie = onHitZombie

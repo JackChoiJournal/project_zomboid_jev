@@ -867,7 +867,7 @@ describe('Skills.lua lifecycle', () => {
       'aiming Shotgun at a zombie 2.0 tiles away',
       'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 2 rounds',
       'try 1 went off: shot 1, facing off by 0 deg, 1 rounds left',
-      'hit a zombie with Shotgun (hit 1)',
+      'hit a standing zombie 2.0 tiles away with Shotgun (hit 1)',
       'racking Shotgun',
       'aiming Shotgun at a zombie 2.0 tiles away',
       'try 2: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
@@ -1338,6 +1338,96 @@ describe('Skills.lua lifecycle', () => {
       thenCrawler: true,
       logged: "a standing zombie 1.4 tiles away is inside the game's 1.5-tile ignore-prone range: taking it before the one on the ground",
     });
+  });
+
+  // tsk_32: the game's swing takes any standing zombie in its arc with a bone inside reach over one
+  // on the ground; six swings at a crawler 0.8 tiles away missed with a standing one just past 1.5.
+  it('a standing zombie after the player in front and inside reach plus bones is taken before a crawler', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        function CORE:getIgnoreProneZombieRange() return 1.5 end
+        local bat = BAT(); INV = { bat }; HELD = bat
+        local crawler = ZOMBIE(101.3, 100.5); crawler.crawling = true   -- 0.8 tiles east
+        local standing = ZOMBIE(102.1, 100.8)                            -- 1.6 tiles, nearly east (bat 1.2 + 0.5)
+        function standing:getTarget() return PLAYER end
+        local behind = ZOMBIE(98.8, 100.5)                               -- 1.7 tiles west: not in the arc
+        function behind:getTarget() return PLAYER end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local tookStanding = run.walkTo ~= nil and run.walkTo.x == standing.x   -- 1.6: walks up to it
+        standing.x, standing.y = 100.5, 103.0                            -- walked off to the south, 2.5 tiles
+        Skills.update(run, PLAYER, 1000)
+        local logged
+        for _, l in ipairs(FIGHT_LOG()) do if l:find('inside the swing') then logged = l end end
+        return { tookStanding = tookStanding, thenCrawler = PLAYER.faced == crawler,
+          standingFirst = run.standingFirst, logged = logged }
+      `),
+    ).toEqual({
+      tookStanding: true,
+      thenCrawler: true,
+      standingFirst: true,
+      logged: "a standing zombie 1.6 tiles away is in front and inside the swing's reach: the game would hit it, so taking it before the one on the ground",
+    });
+  });
+
+  it('a standing zombie taken over a crawler for the game rule is swung at without holding', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        function CORE:getIgnoreProneZombieRange() return 1.5 end
+        local bat = BAT(); INV = { bat }; HELD = bat
+        local crawler = ZOMBIE(101.2, 100.5); crawler.crawling = true   -- 0.7 tiles east
+        local standing = ZOMBIE(101.5, 100.6)                            -- 1.0 tiles east
+        function standing:getTarget() return PLAYER end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { faced = PLAYER.faced == standing, swings = PLAYER.swings }
+      `),
+    ).toEqual({ faced: true, swings: 1 });
+  });
+
+  // tsk_32 downed-mixed: a swing at a standing zombie 1.1 tiles away hit the one lying nearer.
+  it('holds the swing at a standing zombie while one on the ground lies nearer, inside reach and in front', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT(); INV = { bat }; HELD = bat
+        local fallen = ZOMBIE(101.2, 100.6); fallen.down = true          -- 0.7 tiles east, on the ground
+        local standing = ZOMBIE(101.6, 100.7)                            -- 1.1 tiles east, standing
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local held = { faced = PLAYER.faced == standing, swings = PLAYER.swings }
+        standing.x, standing.y = 100.5, 101.1                            -- came round: 0.6 tiles south
+        Skills.update(run, PLAYER, 1000)
+        local logged
+        for _, l in ipairs(FIGHT_LOG()) do if l:find('holding') then logged = l end end
+        return { held = held, swings = PLAYER.swings, logged = logged }
+      `),
+    ).toEqual({
+      held: { faced: true, swings: 0 },
+      swings: 1,
+      logged: 'holding the swing at the standing zombie 1.1 tiles away: one on the ground 0.7 tiles away is nearer and inside reach, and the game would hit that one',
+    });
+  });
+
+  it('holds a swing for a zombie on the ground at most FIGHT_HOLD_MS, then swings', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT(); INV = { bat }; HELD = bat
+        local fallen = ZOMBIE(101.0, 100.5); fallen.down = true          -- 0.5 tiles east, on the ground
+        ZOMBIE(101.4, 100.5)                                              -- 0.9 tiles east, standing
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 1500)
+        local early = PLAYER.swings
+        Skills.update(run, PLAYER, 2200)
+        return { early = early, later = PLAYER.swings }
+      `),
+    ).toEqual({ early: 0, later: 1 });
   });
 
   it('a standing zombie nearer than a crawler is taken first', () => {
@@ -2369,6 +2459,13 @@ describe('Scenario.lua (test only)', () => {
     expect(judge('crawler', `{ ${done}, hits = { 'crawler', 'standing' } }`).ok).toBe(true);
     expect(judge('crawler', `{ ${done}, hits = { 'standing', 'crawler' } }`).line).toMatch(
       /^FAIL \(hit the standing zombie before the nearer crawler;/,
+    );
+    // tsk_32: fight took the standing zombie in the swing first on purpose; the crawler still gets hit.
+    expect(judge('crawler', `{ ${done}, standingFirst = true, hits = { 'standing', 'crawler' } }`).line).toMatch(
+      /^PASS \(.*took a standing zombie in the swing first/,
+    );
+    expect(judge('crawler', `{ ${done}, standingFirst = true, hits = { 'standing' } }`).line).toMatch(
+      /^FAIL \(never hit the crawler;/,
     );
     // tsk_15: crawler passed with the crawler still alive.
     expect(judge('crawler', `{ status = 'done', reason = 'no zombie within 6', secs = 13, hits = { 'crawler', 'standing' }, alive = { crawler = true } }`).line).toMatch(
