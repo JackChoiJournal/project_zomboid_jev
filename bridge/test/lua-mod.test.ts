@@ -3106,7 +3106,7 @@ describe('Scenario.lua (test only)', () => {
         while #reported < 3 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
         snap('summary')
         return { seen = seen, windows = windows, reported = reported }
-      `) as { seen: Record<string, string[]>; windows: boolean; reported: string[] };
+      `) as { seen: Record<'setup' | 'running' | 'result' | 'queued' | 'summary', string[]>; windows: boolean; reported: string[] };
       expect(out.windows).toBe(false);
       expect(out.seen.setup).toEqual(['測試 idle 1/2 · 設置中', '待機：10 秒內待在原地不動']);
       expect(out.seen.running).toEqual(['測試 idle 1/2 · 執行中', '待機：10 秒內待在原地不動']);
