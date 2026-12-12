@@ -184,12 +184,96 @@ local function transferIfNeeded(player, item)
 end
 
 ----------------------------------------------------------------------------------------------
--- flee: run 10-15 tiles away from the zombies.
+-- flee: run 10-15 tiles away from the zombies, to a place the player can walk to and go on from.
 -- Ends: arrived, no zombie within 20, or 15 s.
+--
+-- The target is chosen among the squares a walk can reach (a 4-way search round walls, windows,
+-- fences, water, solid objects and the map edge), scored on: away from the zombies; room to go on
+-- past it (reachable squares farther out around it); open ground around it; outdoors over indoors
+-- (a room is a dead end with one way out); a path that does not wind back. A walk that makes no
+-- progress for FLEE_STUCK_MS is dropped and another target picked away from that one (tsk_27:
+-- the old straight-line pick ran into the sea and into rooms).
 
 local flee = {}
 
-local function pickFleeSquare(player, zeds, tried)
+local FLEE_SEARCH_RADIUS = FLEE_MAX_DIST + 4 -- tiles the reachability search covers
+local FLEE_SEARCH_NODES = 1600               -- squares it looks at, at most
+local FLEE_STUCK_MS = 2500                   -- no step nearer the target for this long: stuck
+local FLEE_TRIED_RADIUS = 3                  -- a failed target rules out the squares this close
+local CARDINAL = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+
+local function asksq(sq, name, other)
+    local ok, yes = pcall(function() return sq[name](sq, other) end)
+    if ok then return yes end
+    return nil
+end
+
+local function walkable(sq)
+    return sq ~= nil and asksq(sq, 'isFree', false) ~= false and asksq(sq, 'isWaterSquare') ~= true
+end
+
+--- A wall, a window or a fence to hop between two side-by-side squares (doors are walked through:
+--- the walk opens them).
+local function edgeBlocked(a, b)
+    return asksq(a, 'isWallTo', b) == true or asksq(a, 'isWindowTo', b) == true or asksq(a, 'isHoppableTo', b) == true
+end
+
+--- The squares a walk can reach within FLEE_SEARCH_RADIUS: "x,y" -> { sq, x, y, steps }.
+local function reachable(player)
+    local cell = getCell()
+    local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
+    local start = cell:getGridSquare(px, py, pz)
+    if not start then return nil end
+    local first = { sq = start, x = px, y = py, steps = 0 }
+    local seen, bad = { [px .. ',' .. py] = first }, {}
+    local queue, head = { first }, 1
+    local r2 = FLEE_SEARCH_RADIUS * FLEE_SEARCH_RADIUS
+    while head <= #queue and #queue < FLEE_SEARCH_NODES do
+        local cur = queue[head]
+        head = head + 1
+        for _, d in ipairs(CARDINAL) do
+            local x, y = cur.x + d[1], cur.y + d[2]
+            local key = x .. ',' .. y
+            if not seen[key] and not bad[key] and (x - px) * (x - px) + (y - py) * (y - py) <= r2 then
+                local sq = cell:getGridSquare(x, y, pz)
+                if not walkable(sq) then
+                    bad[key] = true
+                elseif not edgeBlocked(cur.sq, sq) then
+                    local node = { sq = sq, x = x, y = y, steps = cur.steps + 1 }
+                    seen[key] = node
+                    queue[#queue + 1] = node
+                end
+            end
+        end
+    end
+    return seen
+end
+Skills.fleeReachable = reachable
+
+--- How good a place to flee to: higher is better, and what it saw.
+local function fleeScore(node, px, py, ax, ay, seen)
+    local dx, dy = node.x + 0.5 - px, node.y + 0.5 - py
+    local d = math.sqrt(dx * dx + dy * dy)
+    local away = (ax == 0 and ay == 0) and 0 or (dx * ax + dy * ay) / d
+    local open, ahead = 0, 0
+    for ox = -3, 3 do
+        for oy = -3, 3 do
+            local n = seen[(node.x + ox) .. ',' .. (node.y + oy)]
+            if n then
+                open = open + 1
+                local ndx, ndy = n.x + 0.5 - px, n.y + 0.5 - py
+                if ndx * ndx + ndy * ndy > d * d + 1 then ahead = ahead + 1 end
+            end
+        end
+    end
+    local outside = asksq(node.sq, 'isOutside') ~= false
+    local detour = node.steps / math.max(d, 1)
+    local score = 3 * away + 2 * open / 49 + 2 * math.min(ahead / 15, 1) + (outside and 1 or -2)
+        - math.max(detour - 1.5, 0)
+    return score, { dist = d, away = away, open = open, ahead = ahead, outside = outside }
+end
+
+local function awayFrom(zeds)
     -- Away from the zombies, nearer ones weigh more.
     local ax, ay = 0, 0
     for i = 1, #zeds do
@@ -198,65 +282,114 @@ local function pickFleeSquare(player, zeds, tried)
         ax = ax - (z.dx / d) / d
         ay = ay - (z.dy / d) / d
     end
-    local base
-    if ax == 0 and ay == 0 then
-        base = ZombRandFloat(0, 2 * math.pi)
-    else
-        base = math.atan2(ay, ax)
-    end
+    local len = math.sqrt(ax * ax + ay * ay)
+    if len == 0 then return 0, 0 end
+    return ax / len, ay / len
+end
+
+--- The old pick, for when the search finds nothing: the first free square in a straight line away.
+local function straightFleeSquare(player, ax, ay, tried)
+    local base = (ax == 0 and ay == 0) and ZombRandFloat(0, 2 * math.pi) or math.atan2(ay, ax)
     local cell = getCell()
     local px, py, pz = player:getX(), player:getY(), math.floor(player:getZ())
-    local offsets = { 0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5 } -- radians, about 30 degrees apart
-    for _, off in ipairs(offsets) do
+    for _, off in ipairs({ 0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5 }) do
         local angle = base + off
         for d = FLEE_MAX_DIST, FLEE_MIN_DIST, -1 do
             local x = math.floor(px + math.cos(angle) * d)
             local y = math.floor(py + math.sin(angle) * d)
-            local key = x .. ',' .. y
-            if not tried[key] then
+            if not tried[x .. ',' .. y] then
                 local sq = cell:getGridSquare(x, y, pz)
-                if sq and sq:isFree(false) and not sq:isWaterSquare() then
-                    tried[key] = true
-                    return sq
-                end
+                if walkable(sq) then return sq end
             end
         end
     end
     return nil
 end
 
-local function fleeWalk(run, player)
+local function pickFleeSquare(player, zeds, tried)
+    local ax, ay = awayFrom(zeds)
+    local px, py = player:getX(), player:getY()
+    local seen = reachable(player)
+    local best, bestKey, bestScore, bestInfo
+    for key, node in pairs(seen or {}) do
+        if not tried[key] then
+            local dx, dy = node.x + 0.5 - px, node.y + 0.5 - py
+            local d2 = dx * dx + dy * dy
+            if d2 >= FLEE_MIN_DIST * FLEE_MIN_DIST and d2 <= FLEE_MAX_DIST * FLEE_MAX_DIST then
+                local score, info = fleeScore(node, px, py, ax, ay, seen)
+                if info.away > -0.2 and (not bestScore or score > bestScore or (score == bestScore and key < bestKey)) then
+                    best, bestKey, bestScore, bestInfo = node, key, score, info
+                end
+            end
+        end
+    end
+    if best then
+        log(string.format('flee: to %d,%d: %.1f tiles, %s, open %d/49, room past it %d, score %.2f', best.x, best.y,
+            bestInfo.dist, bestInfo.outside and 'outdoors' or 'indoors', bestInfo.open, bestInfo.ahead, bestScore))
+        return best.sq
+    end
+    local sq = straightFleeSquare(player, ax, ay, tried)
+    if sq then log('flee: no reachable square found; running straight away') end
+    return sq
+end
+
+local function markTried(tried, sq)
+    local x, y = sq:getX(), sq:getY()
+    for ox = -FLEE_TRIED_RADIUS, FLEE_TRIED_RADIUS do
+        for oy = -FLEE_TRIED_RADIUS, FLEE_TRIED_RADIUS do tried[(x + ox) .. ',' .. (y + oy)] = true end
+    end
+end
+
+local function fleeWalk(run, player, now)
     local zeds = zombiesNear(player, FLEE_SAFE_RADIUS)
     local sq = pickFleeSquare(player, zeds, run.tried)
     if not sq then return false end
+    markTried(run.tried, sq)
     run.target = sq
     run.tries = run.tries + 1
+    run.bestDist, run.progressAt = nil, now
     run.walk = ISWalkToTimedAction:new(player, sq)
     ISTimedActionQueue.add(run.walk)
     return true
 end
 
-function flee.start(run, player)
+function flee.start(run, player, now)
     run.tried, run.tries = {}, 0
     if #zombiesNear(player, FLEE_SAFE_RADIUS) == 0 then
         return 'done', 'no zombie within 20'
     end
-    if not fleeWalk(run, player) then
+    if not fleeWalk(run, player, now) then
         return 'failed', 'no free square 10-15 tiles away'
     end
 end
 
-function flee.update(run, player)
+function flee.update(run, player, now)
     pcall(function() player:setRunning(true) end)
     if #zombiesNear(player, FLEE_SAFE_RADIUS) == 0 then
         return 'done', 'no zombie within 20'
     end
-    if queued(run.walk) then return nil end
+    if queued(run.walk) then
+        -- Stuck: no step nearer the target for a while (a wall, the water, a dead end).
+        local d = distTo(player, run.target)
+        if not run.bestDist or d < run.bestDist - 0.5 then
+            run.bestDist, run.progressAt = d, now
+            return nil
+        end
+        if now and run.progressAt and now - run.progressAt >= FLEE_STUCK_MS then
+            log(string.format('flee: stuck %.1f tiles from %d,%d; trying another way', d, run.target:getX(),
+                run.target:getY()))
+            ISTimedActionQueue.clear(player)
+            if run.tries >= FLEE_MAX_TRIES or not fleeWalk(run, player, now) then
+                return 'failed', 'stuck, and no other way away from the zombies'
+            end
+        end
+        return nil
+    end
     if run.target and distTo(player, run.target) <= 2 then
         return 'done', 'arrived'
     end
     -- The walk ended without arriving: the path failed. Try another square.
-    if run.tries >= FLEE_MAX_TRIES or not fleeWalk(run, player) then
+    if run.tries >= FLEE_MAX_TRIES or not fleeWalk(run, player, now) then
         return 'failed', 'no path away from the zombies'
     end
 end

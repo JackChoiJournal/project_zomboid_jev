@@ -19,6 +19,7 @@ export const SCENARIOS = [
   'stomp',
   'door',
   'flee',
+  'cornered',
   'loot',
   'eat',
   'drink',

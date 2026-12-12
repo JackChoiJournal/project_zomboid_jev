@@ -64,6 +64,12 @@ local LIST = {
         { role = 'standing', kind = 'standing', dist = 4, turn = 40 },
         { role = 'standing', kind = 'standing', dist = 4, turn = -40 },
     } },
+    -- Against a wall with the zombies on the open side: straight away is into the wall (tsk_27).
+    { name = 'cornered', skill = 'flee', wall = true, zombies = {
+        { role = 'standing', kind = 'standing', dist = 3 },
+        { role = 'standing', kind = 'standing', dist = 4, turn = 40 },
+        { role = 'standing', kind = 'standing', dist = 4, turn = -40 },
+    } },
     { name = 'loot', skill = 'loot', crate = true, waitMs = 40000 },
     { name = 'eat', skill = 'eat', needs = { hunger = 0.5, thirst = 0.05 }, items = { 'Base.Apple' }, waitMs = 70000 },
     { name = 'drink', skill = 'eat', needs = { hunger = 0.05, thirst = 0.5 }, items = { 'Base.WaterBottle' }, waitMs = 70000 },
@@ -261,6 +267,7 @@ local EXPECT = {
         if (o.queued or 0) > 0 then return 'actions were queued' end
     end,
 }
+EXPECT.cornered = EXPECT.flee
 Scenario.EXPECT = EXPECT
 
 --- 'PASS (<facts>)' or 'FAIL (<what went wrong>; <facts>)'.
@@ -329,14 +336,57 @@ local function squareOk(player, x, y, z)
     return sq
 end
 
+Scenario.WALL_SEARCH = 10   -- cornered looks this far for a wall to stand against
+
+--- An outdoor square within WALL_SEARCH tiles with a wall on one side and 4 free squares in a line
+--- on the other: { x, y, z, away = angle to the open side }, nearest first, or nil.
+local function findWallSpot(player)
+    local cell = getCell()
+    local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
+    local function open(x, y)
+        local sq = cell:getGridSquare(x, y, pz)
+        return sq and sq:isFree(false) and not sq:isWaterSquare() and sq or nil
+    end
+    local best, bestD
+    for x = px - Scenario.WALL_SEARCH, px + Scenario.WALL_SEARCH do
+        for y = py - Scenario.WALL_SEARCH, py + Scenario.WALL_SEARCH do
+            local d = (x - px) * (x - px) + (y - py) * (y - py)
+            local sq = (not bestD or d < bestD) and open(x, y)
+            local outside = sq and (function() local ok, v = pcall(function() return sq:isOutside() end); return not ok or v ~= false end)()
+            if sq and outside then
+                for _, dir in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+                    local n = cell:getGridSquare(x + dir[1], y + dir[2], pz)
+                    local okW, wall = pcall(function() return n and sq:isWallTo(n) end)
+                    if okW and wall == true then
+                        local clear = true
+                        for k = 1, 4 do
+                            if not open(x - dir[1] * k, y - dir[2] * k) then clear = false; break end
+                        end
+                        if clear then
+                            best, bestD = { x = x, y = y, z = pz, away = math.atan2(-dir[2], -dir[1]) }, d
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+Scenario.findWallSpot = findWallSpot
+
 --- Squares for the scenario's zombies, one set per direction that has them all free and in a
 --- clear line from the player: the way the player faces first, then round the compass.
-local function placeZombies(player, specs)
-    local fwd = player:getForwardDirection()
-    local base = math.atan2(fwd:getY(), fwd:getX())
+local function placeZombies(player, specs, baseAngle)
+    local base = baseAngle
+    if not base then
+        local fwd = player:getForwardDirection()
+        base = math.atan2(fwd:getY(), fwd:getX())
+    end
     local px, py, pz = player:getX(), player:getY(), math.floor(player:getZ())
     local sets = {}
-    for step = 0, 7 do
+    -- A given direction (cornered: the open side) is the only one tried.
+    for step = 0, baseAngle and 0 or 7 do
         local angle = base + step * math.pi / 4
         local spots = {}
         for _, spec in ipairs(specs) do
@@ -395,6 +445,7 @@ end
 
 -- The runner. One at a time; a new scenario.txt replaces the one running.
 local current = nil
+local pending = {}   -- scenario commands waiting for the running one: { name, seq, times }
 
 -- Hits on spawned zombies, in order, from the game's own events.
 local function recordHit(target, weapon)
@@ -578,6 +629,14 @@ local function setUp(run, player)
                 run.def.name, far))
         end
     end
+    if run.def.wall then
+        local spot = findWallSpot(player)
+        if not spot then return nil, 'no wall with open ground before it within ' .. Scenario.WALL_SEARCH .. ' tiles' end
+        pcall(function() player:teleportTo(spot.x + 0.5, spot.y + 0.5, spot.z) end)
+        run.openSide = spot.away
+        log(string.format('scenario %s: the player stands at %d,%d with a wall behind; the zombies come from the open side',
+            run.def.name, spot.x, spot.y))
+    end
     local wild = removeWild(player)
     if wild > 0 then
         log(string.format('scenario %s: removed %d zombie%s it did not spawn within %d tiles', run.def.name, wild,
@@ -626,7 +685,7 @@ local function setUp(run, player)
         zombies = { spawn(found, 'standing', 'standing') }
     else
         specs = run.def.zombies
-        local sets = placeZombies(player, specs)
+        local sets = placeZombies(player, specs, run.openSide)
         if #sets == 0 then return 'no free squares in a clear line from the player for the zombies' end
         -- Spawned zombies are checked the way fight checks them; a set fight would pass over is
         -- taken away and the next direction tried.
@@ -715,9 +774,15 @@ end
 --- Start a scenario (or `all`). ctx: startSkill(name) -> run, stopSkill(), report(line).
 function Scenario.start(name, seq, player, now, ctx, times)
     if current then
-        -- Sent in the gap after the last run: it is over, so it still says N/M PASS.
         local over = not current.run and current.index >= #current.queue
-        Scenario.finish(player, now, ctx, (not over) and 'replaced by a new scenario' or nil)
+        if not over then
+            -- Commands sent one after another run one after another (tsk_27: `all` cut `idle 5` short).
+            pending[#pending + 1] = { name = name, seq = seq, times = times }
+            log(string.format('scenario %s queued: starts after %s', name, current.name))
+            return
+        end
+        -- Sent in the gap after the last run: it is over, so it still says N/M PASS.
+        Scenario.finish(player, now, ctx)
     end
     times = (name ~= 'all' and tonumber(times)) or 1
     local queue = {}
@@ -777,6 +842,8 @@ function Scenario.finish(player, now, ctx, why)
         say(ctx, line)
     end
     current = nil
+    local nextUp = table.remove(pending, 1)
+    if nextUp then Scenario.start(nextUp.name, nextUp.seq, player, now, ctx, nextUp.times) end
 end
 
 function Scenario.running()
@@ -819,6 +886,10 @@ local function stopLost(player, now, ctx, lost)
         endScenario(run, player, ctx, false, line .. ')')
     end
     local left = #current.queue - current.index
+    if #pending > 0 then
+        log(string.format('scenario: dropped %d queued command%s', #pending, #pending == 1 and '' or 's'))
+        pending = {}
+    end
     local summary = string.format('%d/%d PASS', current.passed, current.ran)
     Scenario.finish(player, now, ctx, string.format('player %s; %s; %d not run', lost, summary, left))
     say(ctx, 'scenario stopped: start a new test character')

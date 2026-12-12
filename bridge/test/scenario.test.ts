@@ -25,7 +25,7 @@ describe('scenario (test only)', () => {
   it('has every fight scenario, one for each other skill (tsk_21), and all', () => {
     expect(SCENARIOS).toEqual([
       'gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door',
-      'flee', 'loot', 'eat', 'drink', 'idle', 'all',
+      'flee', 'cornered', 'loot', 'eat', 'drink', 'idle', 'all',
     ]);
   });
 

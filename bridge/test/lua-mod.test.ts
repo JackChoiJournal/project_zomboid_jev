@@ -2247,7 +2247,7 @@ describe('Scenario.lua (test only)', () => {
       stale: 'stale',
       asSkill: 'incomplete',
       names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door',
-        'flee', 'loot', 'eat', 'drink', 'idle'],
+        'flee', 'cornered', 'loot', 'eat', 'drink', 'idle'],
     });
   });
 
@@ -2850,7 +2850,7 @@ describe('Scenario.lua (test only)', () => {
     expect(out.started).toEqual(['fight']);
     expect(out.running).toBe(false);
     expect(out.reported[0]).toMatch(/^scenario gun: FAIL \(player died; /);
-    expect(out.reported[1]).toBe('scenario all: stopped (player died; 0/1 PASS; 12 not run)');
+    expect(out.reported[1]).toBe('scenario all: stopped (player died; 0/1 PASS; 13 not run)');
     expect(out.reported[2]).toBe('scenario stopped: start a new test character');
     expect(out.reported).toHaveLength(3);
   });
@@ -2907,6 +2907,53 @@ describe('Scenario.lua (test only)', () => {
     expect(out.log.some((l) => l.includes('scenario flee: moved the player back 12.0 tiles to where the scenario started'))).toBe(true);
   });
 
+  it('cornered (tsk_27): stands the player against a wall with the zombies on the open side', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        function s:getZ() return 0 end
+        -- a wall between x = 104 and x = 105, from y = 90 to y = 110
+        function s:isWallTo(o) return math.min(x, o:getX()) == 104 and math.max(x, o:getX()) == 105 and y >= 90 and y <= 110 end
+        return s
+      end
+      function PLAYER:teleportTo(x, y) self.x, self.y = x, y end
+      local reported, started, ctx = RUN('cornered', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      return { x = PLAYER.x, y = PLAYER.y, spawned = SPAWNED, reported = reported }
+    `) as { x: number; y: number; spawned: { x: number; y: number }[]; reported: string[] };
+    expect(out.x).toBe(104.5);
+    expect(out.y).toBe(100.5);
+    expect(out.spawned).toHaveLength(3);
+    for (const z of out.spawned) expect(z.x).toBeLessThan(104); // all on the open (west) side
+    expect(Object.keys(out.reported)).toHaveLength(0); // set up, nothing judged yet
+  });
+
+  it('a scenario sent while another runs waits its turn instead of cutting it short (tsk_27)', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local reported, started, ctx = RUN('idle', 2, function(n) return { name = n, status = 'running', startMs = NOW } end)
+      NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx)
+      Scenario.start('idle', 2, PLAYER, NOW, ctx, 1)          -- sent while idle x2 runs
+      for _ = 1, 120 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, started = #started, running = Scenario.running(), log = LOG }
+    `) as { reported: string[]; started: number; running: boolean; log: string[] };
+    expect(out.log.some((l) => l === '[JevPlays] scenario idle queued: starts after idle')).toBe(true);
+    expect(out.started).toBe(3);
+    expect(out.running).toBe(false);
+    expect(out.reported).toEqual([
+      expect.stringMatching(/^scenario idle \(1\/2\): PASS/),
+      expect.stringMatching(/^scenario idle \(2\/2\): PASS/),
+      'scenario idle x2: 2/2 PASS',
+      expect.stringMatching(/^scenario idle: PASS/),
+    ]);
+  });
+
   it('a new scenario sent in the gap after the last run (tsk_26) still gets the N/M PASS line', () => {
     const out = runLua(`
       ${KIT_INV}
@@ -2947,14 +2994,16 @@ describe('Scenario.lua (test only)', () => {
       return { reported = reported, running = Scenario.running(), started = started }
     `) as { reported: string[]; running: boolean; started: string[] };
     expect(out.running).toBe(false);
-    expect(out.reported).toHaveLength(14);
+    expect(out.reported).toHaveLength(15);
     expect(out.reported[0]).toBe(
       'scenario gun: SKIP (the player carries weapons testkit did not add (Axe): fight would use them; drop them or use another save)',
     );
     // Only fight cares about the player's own weapons: the other skills still run.
     expect(out.reported.slice(0, 8).every((l) => l.includes(': SKIP ('))).toBe(true);
-    expect(out.reported.slice(8, 13).some((l) => l.includes(': SKIP ('))).toBe(false);
-    expect(out.reported[13]).toBe('scenario all: 0/5 PASS (8 skipped)');
+    // cornered (9) needs a wall, and this world has none.
+    expect(out.reported[9]).toMatch(/^scenario cornered: SKIP \(no wall with open ground before it within 10 tiles\)$/);
+    expect([8, 10, 11, 12, 13].some((i) => out.reported[i]!.includes(': SKIP ('))).toBe(false);
+    expect(out.reported[14]).toBe('scenario all: 0/5 PASS (9 skipped)');
   });
 });
 
@@ -3061,5 +3110,83 @@ describe('Rescue.lua and the revive / clearzombies kits (test only, tsk_25)', ()
     `) as { revive: string; clear: string };
     expect(out.revive).toMatch(/^revive failed: the player is already dead .*新角色 \(CONTINUE WITH NEW CHARACTER\)/);
     expect(out.clear).toMatch(/^clearzombies failed: the player is already dead/);
+  });
+});
+
+describe('flee picks a way out it can walk to and go on from (tsk_27)', () => {
+  // The player stands at 100.5,100.5; one zombie 3.5 tiles west, so straight away is east.
+  const WORLD = String.raw`
+    local Skills = require('JevPlays/Skills')
+    ZOMBIE(97, 100.5)
+    function TARGET(run) return run.target and { x = run.target:getX(), y = run.target:getY() } end
+  `;
+
+  it('turns aside from water instead of running into the sea', () => {
+    const out = runLua(`
+      ${WORLD}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        function s:isWaterSquare() return x >= 106 end
+        return s
+      end
+      local run = Skills.start('flee', PLAYER, 0, 1)
+      return { status = run.status, target = TARGET(run) }
+    `) as { status: string; target: { x: number; y: number } };
+    expect(out.status).toBe('running');
+    expect(out.target.x).toBeLessThan(106);
+    expect(Math.abs(out.target.y - 100)).toBeGreaterThanOrEqual(8); // round the water, not into it
+  });
+
+  it('does not run into a room: an outdoor square beats a nearer-away indoor one', () => {
+    const out = runLua(`
+      ${WORLD}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        function s:isOutside() return not (x >= 105 and y >= 92 and y <= 108) end
+        return s
+      end
+      local run = Skills.start('flee', PLAYER, 0, 1)
+      return { target = TARGET(run) }
+    `) as { target: { x: number; y: number } };
+    const indoors = out.target.x >= 105 && out.target.y >= 92 && out.target.y <= 108;
+    expect(indoors).toBe(false);
+  });
+
+  it('goes round a wall it cannot pass: never picks a square the walk cannot reach', () => {
+    const out = runLua(`
+      ${WORLD}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        -- a long wall between x = 102 and x = 103, from y = 80 to y = 120
+        function s:isWallTo(o) return math.min(x, o:getX()) == 102 and math.max(x, o:getX()) == 103 and y >= 80 and y <= 120 end
+        return s
+      end
+      local run = Skills.start('flee', PLAYER, 0, 1)
+      return { target = TARGET(run), reachable = Skills.fleeReachable(PLAYER)['110,100'] ~= nil }
+    `) as { target: { x: number; y: number }; reachable: boolean };
+    expect(out.reachable).toBe(false);
+    expect(out.target.x).toBeLessThanOrEqual(102);
+  });
+
+  it('gives up a walk that makes no progress for 2.5 s and heads somewhere else', () => {
+    const out = runLua(`
+      ${WORLD}
+      local run = Skills.start('flee', PLAYER, 0, 1)
+      local first = TARGET(run)
+      Skills.update(run, PLAYER, 500)
+      Skills.update(run, PLAYER, 2000)
+      local before = CLEARED
+      Skills.update(run, PLAYER, 3100)      -- 2.6 s with no step nearer
+      return { first = first, second = TARGET(run), cleared = CLEARED - before, tries = run.tries,
+        status = run.status, stuck = (function() for _, l in ipairs(LOG) do if string.find(l, 'flee: stuck', 1, true) then return true end end return false end)() }
+    `) as { first: { x: number; y: number }; second: { x: number; y: number }; cleared: number; tries: number; status: string; stuck: boolean };
+    expect(out.status).toBe('running');
+    expect(out.stuck).toBe(true);
+    expect(out.cleared).toBe(1);
+    expect(out.tries).toBe(2);
+    expect(Math.hypot(out.second.x - out.first.x, out.second.y - out.first.y)).toBeGreaterThan(3);
   });
 });
