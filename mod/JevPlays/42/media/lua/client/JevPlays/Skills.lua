@@ -34,18 +34,27 @@ local FIGHT_MAX_EQUIPS = 2       -- times in a row to take the gun out again bef
 -- The game stomps a zombie on the ground only nearer than 0.6 tiles (CombatManager.calculateAttackVars:
 -- aimAtFloor needs targetDistance < 0.6), measured its own way: stomp from 0.5 so a 0.6 here is not
 -- a shove at the air (tsk_15: stomps at "0.6 tiles" did nothing).
-local FIGHT_STOMP_REACH = 0.5
 -- The game measures that 0.6 to the nearest of the body's bones (CombatManager
 -- .getNearestTargetPosAndDot: head, pelvis, dress bones), not to the zombie's own point, so from
 -- 0.5 off its point a stomp often comes out as a shove at the air (tsk_16: 1 hit in 22 stomps).
 -- After each stomp the game's verdict is read (IsoGameCharacter.isAimAtFloor); on a shove the
--- next spot is tried: nearer its point, then by either end of the body (along its facing).
+-- next spot is tried: nearer, then by either end of the body (along its facing).
+--
+-- A spot is beside the zombie on the player's side (`stand` tiles from its point, toward the
+-- player), never its point itself: a walk to the point a body lies on went round it, away and
+-- back (tsk_17: "walks the other way, comes back, shoves, then stomps"). The player walks only
+-- when farther than `reach` from the spot, so a stomp that leaves the player a little off does
+-- not set off a walk of a few steps.
 local STOMP_SPOTS = {
-    { along = 0, reach = FIGHT_STOMP_REACH, name = 'its point' },
-    { along = 0, reach = 0.25, name = 'nearer its point' },
+    { stand = 0.3, reach = 0.45, name = 'beside it' },
+    { stand = 0.1, reach = 0.2, name = 'nearer' },
     { along = 0.5, reach = 0.25, name = 'one end of the body' },
     { along = -0.5, reach = 0.25, name = 'the other end of the body' },
 }
+-- A stomp still playing leaves the player aiming (isAiming reads isPerformingHostileAnimation).
+-- Another stomp asked for then did nothing (tsk_17: every stomp 0.8 s after a stomp missed), so
+-- the next one waits for it to end, this long at most.
+local STOMP_ANIM_MAX_MS = 2000
 local FIGHT_MAX_RELOADS = 4      -- rack/reload attempts in a row without a shot before giving up the gun
 local FIGHT_RELOAD_RETRY_MS = 600 -- the same rack/reload asked again only after this long
 local FIGHT_SETTLE_MAX_MS = 1500 -- wait at most this long for the aim to settle before a shot
@@ -309,9 +318,101 @@ local function equip(run, player, item)
     log('fight: equipping ' .. item:getDisplayName())
 end
 
+--- Raise the gun and keep it raised. Every frame the game sets isAiming from the aim key
+--- (IsoPlayer.updateInternal2: setIsAiming(inputState.isAiming)), so a setIsAiming(true) from
+--- Lua lasted until the next frame: the aiming delay was reset each frame and never ran down
+--- (tsk_17: "aiming delay 25.0" before every shot), and the gun went up and down, playing its
+--- raise and lower sounds. The game's own aim toggle (CharacterInputComponent forceAim) holds
+--- the aim key down for it, as when a person toggles aim on.
+local function holdAim(run, player)
+    if not run.forceAim then
+        run.forceAim = true
+        local ok = pcall(function() player:setForceAim(true) end)
+        if not ok and not run.forceAimLogged then
+            run.forceAimLogged = true
+            log('fight: cannot hold aim with the game\'s aim toggle (setForceAim failed)')
+        end
+    end
+    player:setIsAiming(true)
+end
+
 local function stopAiming(run, player)
     run.aimSince = nil
+    if run.forceAim then
+        run.forceAim = nil
+        pcall(function() player:setForceAim(false) end)
+    end
     pcall(function() player:setIsAiming(false) end)
+end
+
+-- While a gun is raised the game turns the player toward the mouse every frame
+-- (IsoGameCharacter.update -> IsoPlayer.setAngleFromAim, which reads AimingReticle, which is the
+-- mouse with keyboard and mouse), so faceThisObject was undone and shots went where the mouse
+-- happened to be (tsk_17: "facing off by 71 deg" right after a shot fired at 0 deg). fight puts
+-- the mouse on the zombie the way a person would: on its chest. The game reads the mouse at the
+-- aim's height (getAimOriginPosZ: chest height), so a point drawn at that height turns the
+-- player straight at the zombie.
+local CHEST_HEIGHT = 0.495          -- IsoGameCharacter.getChestHeight
+local MOUSE_STUCK_MS = 500          -- the mouse not where it was put for this long: say so once
+local MOUSE_SLACK_PX = 3
+
+local function aimHeight(player)
+    local ok, h = pcall(function() return player:getAimOriginPosZ() end)
+    if ok and type(h) == 'number' then return h end
+    return player:getZ() + CHEST_HEIGHT
+end
+
+local function playerNum(player)
+    local ok, n = pcall(function() return player:getPlayerNum() end)
+    if ok and type(n) == 'number' then return n end
+    return 0
+end
+
+--- Put the mouse on the zombie. Returns false when the game gives no way to.
+local function pointMouseAt(run, player, zombie, now)
+    if not (isoToScreenX and isoToScreenY and setMouseXY and getMouseX and getMouseY) then return false end
+    local ok, err = pcall(function()
+        -- Did the last move take? A game window without focus may not let the mouse be moved.
+        local want = run.mouseWant
+        if want then
+            local dx, dy = getMouseX() - want.x, getMouseY() - want.y
+            if math.abs(dx) > MOUSE_SLACK_PX or math.abs(dy) > MOUSE_SLACK_PX then
+                run.mouseStuckSince = run.mouseStuckSince or now
+                if now - run.mouseStuckSince >= MOUSE_STUCK_MS and not run.mouseStuckLogged then
+                    run.mouseStuckLogged = true
+                    log(string.format('fight: the mouse stays at %d,%d, not on the zombie at %d,%d: '
+                        .. 'the game window may not have focus, and shots go where the mouse is',
+                        getMouseX(), getMouseY(), want.x, want.y))
+                end
+            else
+                run.mouseStuckSince = nil
+            end
+        end
+        local pn, h = playerNum(player), aimHeight(player)
+        local x = math.floor(isoToScreenX(pn, zombie:getX(), zombie:getY(), h) + 0.5)
+        local y = math.floor(isoToScreenY(pn, zombie:getX(), zombie:getY(), h) + 0.5)
+        if not want or want.x ~= x or want.y ~= y then setMouseXY(x, y) end
+        run.mouseWant = { x = x, y = y }
+    end)
+    if not ok and not run.mouseErrorLogged then
+        run.mouseErrorLogged = true
+        log('fight: cannot put the mouse on the zombie: ' .. tostring(err))
+    end
+    return ok
+end
+
+--- Tiles between where the mouse points (at the aim's height) and the zombie, or nil.
+local function mouseMiss(player, zombie)
+    if not (screenToIsoX and screenToIsoY and getMouseX and getMouseY) then return nil end
+    local ok, d = pcall(function()
+        local pn, h = playerNum(player), aimHeight(player)
+        local mx, my = getMouseX(), getMouseY()
+        local dx = screenToIsoX(pn, mx, my, h) - zombie:getX()
+        local dy = screenToIsoY(pn, mx, my, h) - zombie:getY()
+        return math.sqrt(dx * dx + dy * dy)
+    end)
+    if ok and type(d) == 'number' then return d end
+    return nil
 end
 
 -- While the player aims, the game pans the camera toward the mouse cursor when the option
@@ -439,6 +540,8 @@ local function gunAimText(player, zombie)
     local parts = {}
     local deg = gunAimError(player, zombie)
     if deg then parts[#parts + 1] = string.format('gun off by %d deg', math.floor(deg + 0.5)) end
+    local miss = mouseMiss(player, zombie)
+    if miss then parts[#parts + 1] = string.format('mouse %.2f tiles off', miss) end
     local delay = aimingDelay(player)
     if delay then parts[#parts + 1] = string.format('aiming delay %.1f', delay) end
     local ok, v = pcall(function() return player:getCurrentVerticalAimAngle() end)
@@ -655,7 +758,8 @@ function FIRE.update(run, player, now, nearest)
     if state ~= 'ready' then return 'next', 'the gun is out of ammo' end
 
     player:faceThisObject(nearest.zombie)
-    player:setIsAiming(true)
+    holdAim(run, player)
+    pointMouseAt(run, player, nearest.zombie, now)
     if not run.aimSince then
         run.aimSince = now
         log(string.format('fight: aiming %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
@@ -873,10 +977,17 @@ end
 --- Crawling and helpless zombies are hit with the best melee weapon carried, or stomped when
 --- there is none: never shot (tsk_13). The gun goes back in hand for the next standing zombie.
 
---- Where to stand for the stomp spot `spot`: the zombie's point, or along its facing from it.
---- Returns { x, y }, or nil when the spot needs a facing the game does not give.
-local function stompPoint(z, spot)
-    if spot.along == 0 then return { x = z:getX(), y = z:getY() } end
+--- Where to stand for the stomp spot `spot`: beside the zombie on the player's side, or along its
+--- facing from its point. Returns { x, y }, or nil when the spot needs a facing the game does
+--- not give.
+local function stompPoint(z, spot, player)
+    if spot.stand then
+        local dx, dy = player:getX() - z:getX(), player:getY() - z:getY()
+        local len = math.sqrt(dx * dx + dy * dy)
+        if len < 0.01 then return { x = z:getX(), y = z:getY() } end
+        local s = math.min(spot.stand, len)
+        return { x = z:getX() + dx / len * s, y = z:getY() + dy / len * s }
+    end
     local ok, fx, fy = pcall(function()
         local f = z:getForwardDirection()
         return f:getX(), f:getY()
@@ -887,18 +998,30 @@ local function stompPoint(z, spot)
     return { x = z:getX() + fx / len * spot.along, y = z:getY() + fy / len * spot.along }
 end
 
-local function nextStompSpot(run, z)
+local function nextStompSpot(run, z, player)
     for _ = 1, #STOMP_SPOTS do
         run.stompSpot = run.stompSpot >= #STOMP_SPOTS and 1 or run.stompSpot + 1
-        if stompPoint(z, STOMP_SPOTS[run.stompSpot]) then return end
+        if stompPoint(z, STOMP_SPOTS[run.stompSpot], player) then return end
     end
+end
+
+--- Is the last stomp still playing? Waits STOMP_ANIM_MAX_MS at most after it.
+local function stompPlaying(run, player, now)
+    if player:isAttacking() then return true end
+    if not run.lastSwingMs or now - run.lastSwingMs >= STOMP_ANIM_MAX_MS then return false end
+    local ok, aiming = pcall(function() return player:isAiming() end)
+    return ok and aiming == true
 end
 
 local function stomp(run, player, now, nearest)
     local z = nearest.zombie
     if run.stompTarget ~= z then run.stompTarget, run.stompSpot = z, 1 end
+    -- Nothing moves until the last stomp has played out: a walk asked for meanwhile is dropped
+    -- (stopOnAim) and a stomp does nothing.
+    if stompPlaying(run, player, now) then return nil end
+    if run.lastSwingMs and now - run.lastSwingMs < FIGHT_SWING_MS then return nil end
     local spot = STOMP_SPOTS[run.stompSpot]
-    local point = stompPoint(z, spot) or { x = z:getX(), y = z:getY() }
+    local point = stompPoint(z, spot, player) or { x = z:getX(), y = z:getY() }
     local dx, dy = point.x - player:getX(), point.y - player:getY()
     local away = math.sqrt(dx * dx + dy * dy)
     local zsq = math.floor(point.x) .. ',' .. math.floor(point.y)
@@ -911,7 +1034,6 @@ local function stomp(run, player, now, nearest)
     end
     stopWalking(run, player)
     player:faceThisObject(z)
-    if (run.lastSwingMs and now - run.lastSwingMs < FIGHT_SWING_MS) or player:isAttacking() then return nil end
     run.lastSwingMs = now
     if not ballisticsReady(player) then return 'next', 'cannot stomp: player has no ballistics controller' end
     log(string.format('fight: stomping a zombie on the ground %.1f tiles away', nearest.dist))
@@ -934,14 +1056,20 @@ local function stomp(run, player, now, nearest)
     if ok and okFloor and floor == false then
         run.stompShoves = (run.stompShoves or 0) + 1
         local from = spot.name
-        nextStompSpot(run, z)
+        nextStompSpot(run, z, player)
         log(string.format('fight: stomp %d came out as a shove from %s, %.2f tiles off it; next from %s',
             run.stomps, from, away, STOMP_SPOTS[run.stompSpot].name))
     end
+    -- The game puts isAiming back to the aim key the next frame anyway; from now on isAiming()
+    -- is true only while the stomp plays (stompPlaying).
+    pcall(function() player:setIsAiming(false) end)
     return nil
 end
 
 function GROUND.update(run, player, now, nearest)
+    -- A gun held up for a standing zombie stays up with the aim toggle on: put it down, or the
+    -- player stays aiming and every walk and stomp waits on it.
+    if run.forceAim then stopAiming(run, player) end
     local okPick, weapon = pcall(MELEE.pick, player)
     if not okPick then weapon = nil end
     if not weapon then return stomp(run, player, now, nearest) end
@@ -1044,7 +1172,7 @@ function fight.update(run, player, now)
 end
 
 function fight.stop(run, player)
-    pcall(function() player:setIsAiming(false) end)
+    stopAiming(run, player)
     releaseCamera(player, run.endMs or 0)
     if Skills.fightRun == run then Skills.fightRun = nil end
     if run.gun then

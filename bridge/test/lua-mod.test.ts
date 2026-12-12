@@ -145,7 +145,9 @@ function PLAYER:setIsAiming(v) self.aiming = v end
 -- SWINGING = true: the swing animation still plays. The game's isAiming() is then true whatever
 -- setIsAiming said (IsoGameCharacter.isAiming reads isPerformingHostileAnimation).
 SWINGING = false
-function PLAYER:isAiming() return SWINGING or self.aiming == true end
+function PLAYER:isAiming() return SWINGING or self.aiming == true or self.forceAim == true end
+-- The game's aim toggle (CharacterInputComponent forceAim): the aim key held down for the player.
+function PLAYER:setForceAim(v) self.forceAim = v end
 function PLAYER:DoAttack() self.swings = self.swings + 1 end
 -- The game's attack button (IsoLivingCharacter.AttemptAttack), reduced: with a gun in hand a
 -- target closer than the gun's minimum range is shoved (no attack hook, so no shot or its
@@ -1226,7 +1228,7 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
-  it('stomp walks to the point the zombie lies on, and stops aiming first so the game does not drop the walk', () => {
+  it('stomp walks to a spot beside the zombie on the player\'s side, and stops aiming first so the game does not drop the walk', () => {
     expect(
       runLua(`
         ${FIGHT_LOG}
@@ -1238,25 +1240,53 @@ describe('Skills.lua lifecycle', () => {
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
         local first = QUEUE()[1]
-        PLAYER.x = 102.95                                                 -- 0.55 tiles: not yet in reach
+        PLAYER.x = 102.6                                                  -- 0.9 tiles: not yet in reach
         FINISH_QUEUE()
         Skills.update(run, PLAYER, 200)
-        local at055 = { stomps = STOMPS, walk = QUEUE()[1] and QUEUE()[1].__class }
-        PLAYER.x = 103.1                                                  -- 0.4 tiles
+        local at09 = { stomps = STOMPS, walk = QUEUE()[1] and QUEUE()[1].__class }
+        PLAYER.x = 102.85                                                 -- 0.65 tiles: near enough
+        FINISH_QUEUE()
         Skills.update(run, PLAYER, 300)
-        local stomped = { stomps = STOMPS, aiming = PLAYER:isAiming() }
-        z.x = 104.5                                                       -- pushed off: 1.4 tiles
-        Skills.update(run, PLAYER, 500)
+        local stomped = { stomps = run.stomps, walk = QUEUE()[1] ~= nil, aiming = PLAYER:isAiming() }
+        z.x = 104.5                                                       -- pushed off: 1.65 tiles
+        Skills.update(run, PLAYER, 1200)
         local again = QUEUE()[1]
-        return { first = { first.__class, first.x, first.y }, at055 = at055, stomped = stomped,
+        return { first = { first.__class, first.x, first.y }, at09 = at09, stomped = stomped,
           again = { again.__class, again.x, again.aimingWhenAsked }, shots = SHOTS }
       `),
     ).toEqual({
-      first: ['ISPathFindAction', 103.5, 100.5],
-      at055: { stomps: 0, walk: 'ISPathFindAction' },
-      stomped: { stomps: 1, aiming: true },
-      again: ['ISPathFindAction', 104.5, false],
+      first: ['ISPathFindAction', 103.2, 100.5],
+      at09: { stomps: 0, walk: 'ISPathFindAction' },
+      stomped: { stomps: 1, walk: false, aiming: false },
+      again: ['ISPathFindAction', 104.2, false],
       shots: 0,
+    });
+  });
+
+  it('the next stomp waits for the last one to play out, and so does a walk', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
+          return { __class = 'ISPathFindAction', x = x, y = y } end }
+        local z = ZOMBIE(101.0, 100.5); z.down = true                    -- 0.5 tiles
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)                                   -- stomp 1
+        SWINGING = true                                                   -- still playing
+        Skills.update(run, PLAYER, 1000)
+        z.x = 102.5                                                       -- 2 tiles off now
+        Skills.update(run, PLAYER, 1500)
+        local during = { stomps = run.stomps, walk = QUEUE()[1] ~= nil }
+        SWINGING = false
+        Skills.update(run, PLAYER, 1600)
+        local after = { stomps = run.stomps, walk = QUEUE()[1] and QUEUE()[1].__class }
+        return { during = during, after = after }
+      `),
+    ).toEqual({
+      during: { stomps: 1, walk: false },
+      after: { stomps: 1, walk: 'ISPathFindAction' },
     });
   });
 
@@ -1295,16 +1325,16 @@ describe('Skills.lua lifecycle', () => {
           shoves = run.stompShoves, spot = run.stompSpot, log = log }
       `),
     ).toEqual({
-      nearer: [103.5, 100.5],
+      nearer: [103.4, 100.5],
       endOf: [103.5, 101],
       stomps: 4,
       shoves: 2,
       spot: 3,
       log: [
         'stomping a zombie on the ground 0.4 tiles away',
-        'stomp 1 came out as a shove from its point, 0.40 tiles off it; next from nearer its point',
+        'stomp 1 came out as a shove from beside it, 0.10 tiles off it; next from nearer',
         'stomping a zombie on the ground 0.1 tiles away',
-        'stomp 2 came out as a shove from nearer its point, 0.10 tiles off it; next from one end of the body',
+        'stomp 2 came out as a shove from nearer, 0.00 tiles off it; next from one end of the body',
         'stomping a zombie on the ground 0.4 tiles away',
         'stomping a zombie on the ground 0.4 tiles away',
       ],
@@ -1410,6 +1440,56 @@ describe('Skills.lua lifecycle', () => {
         'try 1: firing Shotgun at a zombie 5.0 tiles away, facing off by 0 deg, 3 rounds, gun off by 0 deg, aiming delay 0.0, vertical aim 0 deg',
         'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
       ],
+    });
+  });
+
+  it('fight holds the gun up with the aim toggle and puts the mouse on the zombie\'s chest', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        -- The game's projection at zoom 1, camera at 0,0 (IsoUtils.XToScreen/YToScreen, XToIso/YToIso).
+        MOUSE = { x = 5, y = 7 }
+        MOUSE_FROZEN = false
+        function isoToScreenX(_, x, y, z) return 64 * (x - y) end
+        function isoToScreenY(_, x, y, z) return 32 * (x + y) - 192 * z end
+        function screenToIsoX(_, sx, sy, f) return (sx + 2 * sy) / 128 + 3 * f end
+        function screenToIsoY(_, sx, sy, f) return (sx - 2 * sy) / -128 + 3 * f end
+        function getMouseX() return MOUSE.x end
+        function getMouseY() return MOUSE.y end
+        function setMouseXY(x, y) if not MOUSE_FROZEN then MOUSE.x, MOUSE.y = x, y end end
+        ZOMBIE(105.5, 100.5)                                              -- 5 tiles east
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local aimed = { forceAim = PLAYER.forceAim, mouse = { MOUSE.x, MOUSE.y } }
+        Skills.update(run, PLAYER, 800)
+        local shot = SHOTS
+        Skills.stop(run, PLAYER, 900)
+        local stopped = { forceAim = PLAYER.forceAim, aiming = PLAYER:isAiming() }
+        -- A game window without focus: the mouse does not move.
+        ZOMBIES = {}; ZOMBIE(105.5, 100.5)
+        HELD = GUN({ chambered = true, ammo = 2 })
+        MOUSE, MOUSE_FROZEN = { x = 5, y = 7 }, true
+        local run2 = Skills.start('fight', PLAYER, 1000, 2)
+        Skills.update(run2, PLAYER, 1100)                                 -- mouse put on the zombie
+        Skills.update(run2, PLAYER, 1200)                                 -- it has not moved
+        Skills.update(run2, PLAYER, 1750)                                 -- still not, 550 ms on
+        Skills.update(run2, PLAYER, 1760)
+        local stuck = 0
+        for _, l in ipairs(FIGHT_LOG()) do if string.find(l, 'the mouse stays', 1, true) then stuck = stuck + 1 end end
+        local tryLine
+        for _, l in ipairs(FIGHT_LOG()) do if string.find(l, 'try 1: firing', 1, true) then tryLine = tryLine or l end end
+        Skills.stop(run2, PLAYER, 1800)
+        return { aimed = aimed, shot = shot, stopped = stopped, stuck = stuck, tryLine = tryLine }
+      `),
+    ).toEqual({
+      // 105.5,100.5 drawn at chest height (0.495): 64 * 5 = 320, 32 * 206 - 192 * 0.495 = 6496.96
+      aimed: { forceAim: true, mouse: [320, 6497] },
+      shot: 1,
+      stopped: { forceAim: false, aiming: false },
+      stuck: 1,
+      tryLine: 'try 1: firing Shotgun at a zombie 5.0 tiles away, facing off by 0 deg, 3 rounds, mouse 0.00 tiles off',
     });
   });
 
