@@ -17,6 +17,7 @@ export const SCENARIOS = [
   'downed-only',
   'crawler',
   'stomp',
+  'shove',
   'door',
   'all',
 ] as const;

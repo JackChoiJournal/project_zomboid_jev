@@ -43,6 +43,7 @@ local LIST = {
         { role = 'standing', kind = 'standing', dist = 5, turn = 45 },
     } },
     { name = 'stomp', kit = 'gun', zombies = { { role = 'downed', kind = 'downed', dist = 2 } } },
+    { name = 'shove', kit = 'gun', zombies = { { role = 'standing', kind = 'standing', dist = 1 } } },
     { name = 'door', kit = 'melee', door = true },
 }
 Scenario.LIST = LIST
@@ -86,6 +87,7 @@ local function facts(obs)
     if obs.kind then parts[#parts + 1] = 'weapon ' .. obs.kind end
     parts[#parts + 1] = string.format('shots %d, shot hits %d, hits %d, stomps %d', obs.shots or 0,
         obs.shotHits or 0, #(obs.hits or {}), obs.stomps or 0)
+    if (obs.shoves or 0) > 0 then parts[#parts + 1] = string.format('gun shoves %d', obs.shoves) end
     if obs.hits and #obs.hits > 0 then parts[#parts + 1] = 'first hit ' .. obs.hits[1] end
     if obs.walked then parts[#parts + 1] = 'walked' end
     local alive = {}
@@ -140,6 +142,13 @@ local EXPECT = {
     stomp = function(o)
         if (o.stomps or 0) == 0 then return 'never stomped' end
         if count(o.alive) > 0 then return 'the zombie on the ground is still alive' end
+    end,
+    -- A loaded gun and a standing zombie at arm's length: shove it off first, then kill it.
+    shove = function(o)
+        if o.kind ~= 'firearm' then return 'did not use the gun' end
+        if (o.shoves or 0) == 0 then return 'never shoved' end
+        if o.status ~= 'done' then return 'expected done' end
+        if count(o.alive) > 0 then return 'the zombie is still alive' end
     end,
     door = function(o)
         if #(o.hits or {}) > 0 or (o.shots or 0) > 0 then return 'attacked the zombie behind the door' end
@@ -358,6 +367,7 @@ local function observe(run, fightRun, now)
     obs.secs = math.floor(((fightRun.endMs or now) - fightRun.startMs) / 1000)
     obs.kind = fightRun.kind
     obs.shots, obs.shotHits, obs.stomps = fightRun.shots or 0, fightRun.shotHits or 0, fightRun.stomps or 0
+    obs.shoves = fightRun.shoves or 0
     obs.alive = {}
     -- A zombie that died is taken out of the cell's zombie list (it becomes a corpse): one no longer
     -- in it counts as dead whatever its old object says.

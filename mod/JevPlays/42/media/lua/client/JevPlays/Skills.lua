@@ -60,6 +60,13 @@ local FIGHT_RELOAD_RETRY_MS = 600 -- the same rack/reload asked again only after
 local FIGHT_SETTLE_MAX_MS = 1500 -- wait at most this long for the aim to settle before a shot
 local FIGHT_AIM_MISS = 0.25      -- the gun must point within this many tiles of the zombie to shoot
 local FIGHT_WALK_LOG_MS = 2000   -- a walk re-asked toward the same spot is logged again only after this
+-- With a loaded gun, a standing zombie this near is shoved off first (Jack, cnv_23 msg_61), at
+-- most FIGHT_SHOVES_EACH times in a row and FIGHT_SHOVE_GAP_MS apart; it can be shoved again once
+-- it has been farther than FIGHT_SHOVE_RESET tiles.
+local FIGHT_SHOVE_DIST = 1.0
+local FIGHT_SHOVES_EACH = 2
+local FIGHT_SHOVE_GAP_MS = 1500
+local FIGHT_SHOVE_RESET = 1.5
 local LOOT_MAX_CANDIDATES = 5
 
 -- Containers loot could not reach this session, so it does not walk at them again.
@@ -692,6 +699,66 @@ local function attemptAttack(run, player)
     end
 end
 
+--- Why the game would not take the shove button now, or nil when it would: the checks IsoPlayer's
+--- input loop makes before a shove (no attack animation playing, no shove delay) and the attack
+--- hook's (no attack already started). A check the game does not have is passed.
+local function shoveBlocker(player)
+    local function is(f)
+        local ok, v = pcall(f)
+        if not ok then return nil end
+        return v
+    end
+    if is(function() return player:isAttackStarted() end) == true then return 'an attack is still going on' end
+    if is(function() return player:isPerformingAttackAnimation() end) == true then return 'an attack is still playing' end
+    local melee = is(function() return player:getMeleeDelay() end)
+    if type(melee) == 'number' and melee > 0 then return 'shove delay' end
+    return nil
+end
+Skills.shoveBlocker = shoveBlocker
+
+--- Shove a standing zombie that has come near, with the gun in hand. Returns true when fight is
+--- busy with the shove (asked for it, or waiting to), false to go on with the gun.
+--- The shove button's own call (IsoPlayer's input loop: setDoShove(true), then AttemptAttack):
+--- CombatManager.calculateAttackVars keeps doShove and swaps the gun for bare hands, and the
+--- attack hook (ISReloadWeaponAction.attackHook) takes the melee branch for a shove, so no shot,
+--- no shot sound and no round. stomp has made the same call with a gun in hand since tsk_15.
+local function shoveIfNear(run, player, now, nearest)
+    local z = nearest.zombie
+    run.shoved = run.shoved or {}
+    local rec = run.shoved[z]
+    if rec and nearest.dist > FIGHT_SHOVE_RESET then run.shoved[z] = nil; rec = nil end
+    if nearest.down or nearest.dist > FIGHT_SHOVE_DIST then return false end
+    rec = rec or { n = 0 }
+    if rec.n >= FIGHT_SHOVES_EACH then return false end
+    if rec.ms and now - rec.ms < FIGHT_SHOVE_GAP_MS then return false end
+    local notYet = shoveBlocker(player)
+    if notYet then
+        if run.shoveWaitingFor ~= notYet then
+            run.shoveWaitingFor = notYet
+            log('fight: waiting to shove: ' .. notYet)
+        end
+        return true
+    end
+    run.shoveWaitingFor = nil
+    rec.n, rec.ms = rec.n + 1, now
+    run.shoved[z] = rec
+    run.shoves = (run.shoves or 0) + 1
+    log(string.format('fight: shoving a zombie %.1f tiles away with %s (shove %d on it)',
+        nearest.dist, run.gun:getDisplayName(), rec.n))
+    player:faceThisObject(z)
+    local ok, err = pcall(function()
+        player:setDoShove(true)
+        player:AttemptAttack(0)
+    end)
+    if not ok and not run.shoveErrorLogged then
+        run.shoveErrorLogged = true
+        log('fight: shove failed: ' .. tostring(err))
+    end
+    -- The game put isDoShove back from its own choice; a shot after this must not be a shove.
+    pcall(function() player:setDoShove(false) end)
+    return true
+end
+
 function FIRE.begin(run, player, gun)
     run.gun, run.aimSince, run.lastShotMs, run.reloads = gun, nil, nil, 0
     run.tries, run.shots, run.hits = run.tries or 0, run.shots or 0, run.hits or 0
@@ -730,6 +797,8 @@ function FIRE.update(run, player, now, nearest)
         -- gun, wait for the shot to end, and ask for the same thing again only after
         -- FIGHT_RELOAD_RETRY_MS, so four tries take seconds, not ticks.
         stopAiming(run, player)
+        -- A rack or reload with a zombie at arm's length gets the player bitten: shove it first.
+        if shoveIfNear(run, player, now, nearest) then return nil end
         local stillAiming = false
         pcall(function() stillAiming = player:isAiming() == true end)
         if stillAiming then
@@ -763,6 +832,12 @@ function FIRE.update(run, player, now, nearest)
     if not run.aimSince then
         run.aimSince = now
         log(string.format('fight: aiming %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
+    end
+    -- A standing zombie this near is shoved off before anything else: inside the gun's minimum
+    -- range a shot is a shove anyway, and a miss or a rack lets it bite (Jack, cnv_23 msg_61).
+    if shoveIfNear(run, player, now, nearest) then
+        run.settleSince, run.settleLogged = nil, nil
+        return nil
     end
     -- Shots fly at standing height and miss a zombie on the ground (tsk_12: 16 shots, no hit).
     -- Only zombies on the ground are left: hold fire until one stands or a standing one comes.

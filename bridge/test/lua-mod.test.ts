@@ -854,7 +854,7 @@ describe('Skills.lua lifecycle', () => {
         local bat = BAT()
         HELD = GUN({ chambered = true, ammo = 0 })
         INV = { HELD, bat }
-        ZOMBIE(101.3, 100.5)
+        ZOMBIE(101.8, 100.5)                        -- 1.3 tiles: too far to shove, in the bat's reach
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
         Skills.update(run, PLAYER, 700)             -- the last round
@@ -990,13 +990,98 @@ describe('Skills.lua lifecycle', () => {
       `),
     ).toEqual({
       hooks: 0,
-      shoves: 1,
+      shoves: 2,
       chambered: true,
       log: [
         'Shotgun holds 3 rounds',
         'using firearm Shotgun',
         'aiming Shotgun at a zombie 0.5 tiles away',
+        'shoving a zombie 0.5 tiles away with Shotgun (shove 1 on it)',
         "try 1: zombie 0.5 tiles away is inside Shotgun's 0.61-tile minimum range: the game shoves it instead of shooting",
+      ],
+    });
+  });
+
+  it('with a loaded gun, a standing zombie at arm\'s length is shoved first, then shot once it is off', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)                                   -- shove 1
+        local first = { shoves = SHOVES, shots = SHOTS, doShove = PLAYER.doShove }
+        z.x = 102.8                                                       -- pushed off: 2.3 tiles
+        Skills.update(run, PLAYER, 800)
+        return { first = first, shoves = SHOVES, shots = SHOTS, runShoves = run.shoves, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      first: { shoves: 1, shots: 0, doShove: false },
+      shoves: 1,
+      shots: 1,
+      runShoves: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 0.8 tiles away',
+        'shoving a zombie 0.8 tiles away with Shotgun (shove 1 on it)',
+        'try 1: firing Shotgun at a zombie 2.3 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('the same zombie is shoved at most twice in a row, and again only after it has been off', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles, stays there
+        HELD = GUN({ chambered = true, ammo = 8 })
+        DUD = true                                                        -- shots never go off
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        for t = 100, 6100, 500 do Skills.update(run, PLAYER, t) end
+        local stuck = run.shoves
+        z.x = 103.0                                                       -- off: 2.5 tiles
+        Skills.update(run, PLAYER, 6600)
+        z.x = 101.3                                                       -- back at arm's length
+        Skills.update(run, PLAYER, 9000)
+        DUD = false
+        return { stuck = stuck, after = run.shoves }
+      `),
+    ).toEqual({ stuck: 2, after: 3 });
+  });
+
+  it('a shove waits for an attack still playing and for the shove delay', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(101.3, 100.5)
+        HELD = GUN({ chambered = true, ammo = 2 })
+        PLAYING, MELEE_DELAY = true, 0
+        function PLAYER:isPerformingAttackAnimation() return PLAYING end
+        function PLAYER:getMeleeDelay() return MELEE_DELAY end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        PLAYING, MELEE_DELAY = false, 3
+        Skills.update(run, PLAYER, 200)
+        local waited = SHOVES
+        MELEE_DELAY = 0
+        Skills.update(run, PLAYER, 300)
+        local log = {}
+        for _, l in ipairs(FIGHT_LOG()) do if string.find(l, 'shove', 1, true) then log[#log + 1] = l end end
+        return { waited = waited, shoves = SHOVES, shots = SHOTS, log = log }
+      `),
+    ).toEqual({
+      waited: 0,
+      shoves: 1,
+      shots: 0,
+      log: [
+        'waiting to shove: an attack is still playing',
+        'waiting to shove: shove delay',
+        'shoving a zombie 0.8 tiles away with Shotgun (shove 1 on it)',
       ],
     });
   });
@@ -1920,7 +2005,7 @@ describe('Scenario.lua (test only)', () => {
       bad: 'incomplete',
       stale: 'stale',
       asSkill: 'incomplete',
-      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door'],
+      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'shove', 'door'],
     });
   });
 
@@ -1963,6 +2048,15 @@ describe('Scenario.lua (test only)', () => {
     expect(judge('stomp', `{ ${done}, stomps = 3, hits = {} }`).ok).toBe(true);
     expect(judge('stomp', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, stomps = 0, hits = {}, alive = { downed = true } }`).line).toMatch(
       /^FAIL \(never stomped;/,
+    );
+    expect(judge('shove', `{ ${done}, kind = 'firearm', shoves = 1, shots = 2, shotHits = 1, hits = { 'standing' } }`).line).toMatch(
+      /^PASS \(.*gun shoves 1; first hit standing; all dead\)$/,
+    );
+    expect(judge('shove', `{ ${done}, kind = 'firearm', shoves = 0, shots = 2, shotHits = 1, hits = { 'standing' } }`).line).toMatch(
+      /^FAIL \(never shoved;/,
+    );
+    expect(judge('shove', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, kind = 'firearm', shoves = 2, hits = {}, alive = { standing = true } }`).line).toMatch(
+      /^FAIL \(expected done;/,
     );
     const behind = `status = 'done', reason = 'no zombie within 6 that the player can see and reach (1 behind a wall, door or window)', secs = 0, alive = { standing = true }`;
     expect(judge('door', `{ ${behind}, hits = {} }`).ok).toBe(true);
@@ -2165,10 +2259,10 @@ describe('Scenario.lua (test only)', () => {
     `) as { reported: string[]; running: boolean; spawned: number };
     expect(out.spawned).toBe(0);
     expect(out.running).toBe(false);
-    expect(out.reported).toHaveLength(9);
+    expect(out.reported).toHaveLength(10);
     expect(out.reported[0]).toBe(
       'scenario gun: SKIP (the player carries weapons testkit did not add (Axe): fight would use them; drop them or use another save)',
     );
-    expect(out.reported[8]).toBe('scenario all: 0/0 PASS (8 skipped)');
+    expect(out.reported[9]).toBe('scenario all: 0/0 PASS (9 skipped)');
   });
 });
