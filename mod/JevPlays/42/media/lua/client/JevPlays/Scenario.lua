@@ -9,7 +9,8 @@
 -- Each scenario, in order:
 --   1. clear: remove the zombies earlier scenarios spawned (marked in modData), any other live zombie
 --      within CLEAR_RADIUS, and testkit clear;
---   2. heal the player, god mode on while it runs (when the game allows it);
+--   2. heal the player, god mode on while it runs (when the game allows it); every tick a bite,
+--      infection or low health is healed at once (Rescue.lua) and counted as 'revived N';
 --   3. testkit puts the scenario's weapons in the inventory;
 --   4. spawn the scenario's zombies near the player with the game's addZombiesInOutfit
 --      (LuaManager.GlobalObject: crawler and knocked-down flags), each marked with its role;
@@ -20,6 +21,7 @@
 -- Afterwards the marked zombies still standing are removed and testkit clear runs again.
 
 local Action = require('JevPlays/Action')
+local Rescue = require('JevPlays/Rescue')
 local TestKit = require('JevPlays/TestKit')
 local Skills = require('JevPlays/Skills')
 
@@ -143,6 +145,7 @@ local function facts(obs)
             parts[#parts + 1] = string.format('thirst %.2f -> %.2f', obs.thirstStart, obs.thirstEnd)
         end
         if obs.queued and obs.queued > 0 then parts[#parts + 1] = 'actions queued ' .. obs.queued end
+        if (obs.revives or 0) > 0 then parts[#parts + 1] = 'revived ' .. obs.revives end
         return table.concat(parts, '; ')
     end
     if obs.kind then parts[#parts + 1] = 'weapon ' .. obs.kind end
@@ -155,6 +158,7 @@ local function facts(obs)
     for role in pairs(obs.alive or {}) do alive[#alive + 1] = role end
     table.sort(alive)
     parts[#parts + 1] = #alive == 0 and 'all dead' or ('alive: ' .. table.concat(alive, ', '))
+    if (obs.revives or 0) > 0 then parts[#parts + 1] = 'revived ' .. obs.revives end
     return table.concat(parts, '; ')
 end
 Scenario.facts = facts
@@ -300,21 +304,7 @@ Scenario.CLEAR_RADIUS = 10   -- zombies the scenario did not spawn are taken awa
 --- wandered in turns the test into a different fight (tsk_20: stomp met a standing zombie and
 --- fight rightly failed on it). Farther ones are left alone.
 local function removeWild(player)
-    local px, py, pz = player:getX(), player:getY(), player:getZ()
-    local zombies = getCell():getZombieList()
-    local wild = {}
-    for i = 0, zombies:size() - 1 do
-        local z = zombies:get(i)
-        if z and not z:isDead() and not isMarked(z) and math.abs(z:getZ() - pz) < 1 then
-            local dx, dy = z:getX() - px, z:getY() - py
-            if dx * dx + dy * dy <= Scenario.CLEAR_RADIUS * Scenario.CLEAR_RADIUS then wild[#wild + 1] = z end
-        end
-    end
-    for _, z in ipairs(wild) do
-        z:removeFromWorld()
-        z:removeFromSquare()
-    end
-    return #wild
+    return Rescue.clearZombies(player, Scenario.CLEAR_RADIUS, function(z) return (isMarked(z)) end)
 end
 Scenario.removeWild = removeWild
 
@@ -693,7 +683,7 @@ local function observe(run, fightRun, now)
         end
         if run.zombies and #run.zombies > 0 then
             obs.nearStart, obs.nearEnd = b.near, nearestMarked(run, player)
-            obs.bitten = bitten(player) - (b.bitten or 0)
+            obs.bitten = math.max(0, bitten(player) - (b.bitten or 0)) + (obs.bitesHealed or 0)
         end
         if run.def.crate then
             obs.walked = obs.walked or fightRun.walk ~= nil
@@ -793,15 +783,27 @@ function Scenario.running()
     return current ~= nil
 end
 
---- 'died', 'infected' or nil. God mode cannot be turned on from Lua, so zombies can really
---- kill or infect the test character (cnv_23 msg_90).
+--- 'died' or nil. God mode cannot be turned on from Lua, so zombies can really kill the test
+--- character; bites, infection and low health are healed (protect) and do not stop it (tsk_25).
 function Scenario.playerLost(player)
-    local okD, dead = pcall(function() return player:isDead() end)
-    if okD and dead then return 'died' end
-    local okI, infected = pcall(function() return player:getBodyDamage():IsInfected() end)
-    if okI and infected then return 'infected' end
+    if Rescue.isDead(player) then return 'died' end
     return nil
 end
+
+--- Heal the player the moment it is bitten, infected or low on health, and count it on the run.
+local function protect(player)
+    local why = Rescue.danger(player)
+    if not why then return end
+    local bites = Rescue.bites(player)
+    Rescue.heal(player)
+    log('revived: ' .. why)
+    local run = current.run
+    if run then
+        run.obs.revives = (run.obs.revives or 0) + 1
+        run.obs.bitesHealed = (run.obs.bitesHealed or 0) + bites
+    end
+end
+Scenario.protect = protect
 
 --- The player died or was infected: fail the scenario that was running, drop the rest of
 --- `all` or the repeat, and ask for a new test character.
@@ -825,6 +827,7 @@ end
 --- Move the scenario on; called every tick, also once the player is dead.
 function Scenario.update(player, now, ctx)
     if not current then return end
+    protect(player)
     local lost = Scenario.playerLost(player)
     if lost then return stopLost(player, now, ctx, lost) end
     local run = current.run

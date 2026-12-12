@@ -2201,6 +2201,30 @@ const SCENARIO_WORLD = String.raw`
   end
 `;
 
+// A body that can be bitten, infected and hurt; RestoreToFullHealth heals it and, like the game,
+// resets the stats (hunger, thirst), which Rescue.heal must put back.
+const BODY = String.raw`
+  BODY = { infected = false, bites = 0, health = 100, restored = 0 }
+  STATS = STATS or { hunger = 0.5, thirst = 0.1 }
+  function PLAYER:getStats()
+    return {
+      get = function(_, e) if e == CharacterStat.HUNGER then return STATS.hunger end return STATS.thirst end,
+      set = function(_, e, v) if e == CharacterStat.HUNGER then STATS.hunger = v else STATS.thirst = v end end,
+    }
+  end
+  function PLAYER:getBodyDamage()
+    return {
+      IsInfected = function() return BODY.infected end,
+      getNumPartsBitten = function() return BODY.bites end,
+      getOverallBodyHealth = function() return BODY.health end,
+      RestoreToFullHealth = function()
+        BODY.infected, BODY.bites, BODY.health, BODY.restored = false, 0, 100, BODY.restored + 1
+        STATS.hunger, STATS.thirst = 0, 0
+      end,
+    }
+  end
+`;
+
 describe('Scenario.lua (test only)', () => {
   it('parses scenario.txt like action.txt, and scenario is not a skill', () => {
     expect(
@@ -2741,36 +2765,69 @@ describe('Scenario.lua (test only)', () => {
     expect(out.reported[5]).toBe('scenario idle x5: 4/5 PASS');
   });
 
-  it('infected mid-repeat (tsk_23): that run fails, the rest are dropped, and it asks for a new character', () => {
+  it('infected mid-repeat (tsk_25): healed at once and counted, and the repeat goes on', () => {
     const out = runLua(`
       ${KIT_INV}
       ${SCENARIO_WORLD}
       ${OTHER_WORLD}
-      INFECTED = false
-      function PLAYER:getBodyDamage()
-        return { RestoreToFullHealth = function() end, getNumPartsBitten = function() return BITES end,
-          IsInfected = function() return INFECTED end }
-      end
-      local stopped = 0
-      local reported, started, ctx = RUN('idle', 5, function(name)
+      ${BODY}
+      local reported, started, ctx = RUN('idle', 3, function(name)
         return { name = name, status = 'running', startMs = NOW }
       end)
-      ctx.stopSkill = function() stopped = stopped + 1 end
       for _ = 1, 30 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end   -- run 1 passes, run 2 is running
-      local before = #started
-      BITES, INFECTED = 1, true
-      NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx)
+      BODY.infected, BODY.bites = true, 1
       for _ = 1, 60 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
-      return { reported = reported, running = Scenario.running(), before = before, after = #started }
-    `) as { reported: string[]; running: boolean; before: number; after: number };
-    expect(out.before).toBe(2);
-    expect(out.after).toBe(2);
+      return { reported = reported, running = Scenario.running(), started = #started, log = LOG, body = BODY }
+    `) as { reported: string[]; running: boolean; started: number; log: string[]; body: Record<string, unknown> };
+    expect(out.started).toBe(3);
     expect(out.running).toBe(false);
-    expect(out.reported).toHaveLength(4);
-    expect(out.reported[0]).toMatch(/^scenario idle \(1\/5\): PASS/);
-    expect(out.reported[1]).toMatch(/^scenario idle \(2\/5\): FAIL \(player infected; wait running after \d+ s/);
-    expect(out.reported[2]).toBe('scenario idle: stopped (player infected; 1/2 PASS; 3 not run)');
-    expect(out.reported[3]).toBe('scenario stopped: start a new test character');
+    expect(out.body).toMatchObject({ infected: false, bites: 0, health: 100 });
+    expect(out.log.filter((l) => l.includes('[JevPlays] revived: '))).toEqual(['[JevPlays] revived: infected']);
+    expect(out.reported[1]).toMatch(/^scenario idle \(2\/3\): PASS \(.*; revived 1\)$/);
+    expect(out.reported[3]).toBe('scenario idle x3: 3/3 PASS');
+  });
+
+  it('flee bitten (tsk_25): the bite is healed, and flee still fails as bitten', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      ${BODY}
+      local reported, _, ctx = RUN('flee', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      BODY.bites = 1
+      NOW = 700; Scenario.update(PLAYER, NOW, ctx)        -- healed here
+      local bitesAfterHeal = BODY.bites
+      PLAYER.x = PLAYER.x - 12
+      SKILL.status, SKILL.reason, SKILL.endMs = 'done', 'arrived', 5600
+      NOW = 5600; Scenario.update(PLAYER, NOW, ctx)
+      return { reported = reported, bitesAfterHeal = bitesAfterHeal }
+    `) as { reported: string[]; bitesAfterHeal: number };
+    expect(out.bitesAfterHeal).toBe(0);
+    expect(out.reported[0]).toMatch(/^scenario flee: FAIL \(bitten while fleeing; .*bitten 1; revived 1\)$/);
+  });
+
+  it('low health in a fight (tsk_25): healed, hunger and thirst kept, and the fight scenario still passes', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      ${BODY}
+      local reported, _, ctx = RUN('emptygun', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      STATS.hunger, STATS.thirst = 0.3, 0.2
+      BODY.health = 20
+      NOW = 700; Scenario.update(PLAYER, NOW, ctx)
+      local kept = { hunger = STATS.hunger, thirst = STATS.thirst, health = BODY.health }
+      SKILL.status, SKILL.reason, SKILL.endMs = 'failed', 'no usable weapon (melee: no melee weapon)', 4600
+      NOW = 4600; Scenario.update(PLAYER, NOW, ctx)
+      return { reported = reported, kept = kept, log = LOG }
+    `) as { reported: string[]; kept: Record<string, number>; log: string[] };
+    expect(out.kept).toEqual({ hunger: 0.3, thirst: 0.2, health: 100 });
+    expect(out.log.some((l) => l === '[JevPlays] revived: health 20')).toBe(true);
+    expect(out.reported[0]).toMatch(/^scenario emptygun: PASS \(.*; revived 1\)$/);
   });
 
   it('died during all (tsk_23): fails the scenario it died in and runs no more', () => {
@@ -2898,5 +2955,111 @@ describe('Scenario.lua (test only)', () => {
     expect(out.reported.slice(0, 8).every((l) => l.includes(': SKIP ('))).toBe(true);
     expect(out.reported.slice(8, 13).some((l) => l.includes(': SKIP ('))).toBe(false);
     expect(out.reported[13]).toBe('scenario all: 0/5 PASS (8 skipped)');
+  });
+});
+
+describe('Rescue.lua and the revive / clearzombies kits (test only, tsk_25)', () => {
+  const WORLD = String.raw`
+    ${KIT_INV}
+    function NEAR(x, y)
+      local z = ZOMBIE(x, y)
+      function z:removeFromWorld() self.removed = true end
+      function z:removeFromSquare()
+        for i, v in ipairs(ZOMBIES) do if v == self then table.remove(ZOMBIES, i); return end end
+      end
+      return z
+    end
+  `;
+
+  it('danger names what is wrong; nothing when healthy or already dead', () => {
+    const out = runLua(`
+      ${WORLD}
+      ${BODY}
+      local Rescue = require('JevPlays/Rescue')
+      local r = { ok = Rescue.danger(PLAYER) or 'nil' }
+      BODY.health = 49.6; r.low = Rescue.danger(PLAYER)
+      BODY.bites = 2; r.bitten = Rescue.danger(PLAYER)
+      BODY.infected = true; r.infected = Rescue.danger(PLAYER)
+      function PLAYER:isDead() return true end
+      r.dead = Rescue.danger(PLAYER) or 'nil'
+      return r
+    `);
+    expect(out).toEqual({ ok: 'nil', low: 'health 49', bitten: 'bitten 2', infected: 'infected', dead: 'nil' });
+  });
+
+  it('parses range for nozombies: 1 to 50, and clearzombies is not sent as a prefix of clear', () => {
+    const out = runLua(`
+      local TestKit = require('JevPlays/TestKit')
+      local a = TestKit.parse('seq=9\\nrange=30\\nkit=nozombies\\n', nil)
+      local b = TestKit.parse('seq=9\\nkit=revive\\n', nil)
+      local _, big = TestKit.parse('seq=9\\nrange=51\\nkit=nozombies\\n', nil)
+      local _, zero = TestKit.parse('seq=9\\nrange=0\\nkit=nozombies\\n', nil)
+      local _, word = TestKit.parse('seq=9\\nrange=lots\\nkit=nozombies\\n', nil)
+      local prefixes = {}
+      for k in pairs(TestKit.KITS) do
+        for o in pairs(TestKit.KITS) do
+          if k ~= o and string.sub(o, 1, #k) == k then prefixes[#prefixes + 1] = k .. '<' .. o end
+        end
+      end
+      return { a = a, b = b, big = big, zero = zero, word = word, prefixes = #prefixes }
+    `);
+    expect(out).toEqual({
+      a: { seq: 9, kit: 'nozombies', range: 30 },
+      b: { seq: 9, kit: 'revive' },
+      big: 'incomplete',
+      zero: 'incomplete',
+      word: 'incomplete',
+      prefixes: 0,
+    });
+  });
+
+  it('revive heals, keeps hunger and thirst, and clears every zombie within 10 tiles', () => {
+    const out = runLua(`
+      ${WORLD}
+      ${BODY}
+      local TestKit = require('JevPlays/TestKit')
+      STATS.hunger, STATS.thirst = 0.4, 0.3
+      BODY.infected, BODY.bites, BODY.health = true, 1, 30
+      local near, marked, far = NEAR(105, 100), NEAR(100, 108), NEAR(120, 100)
+      marked.modData = { JevPlaysScenario = 'standing' }
+      local line = TestKit.run(PLAYER, 'revive')
+      return { line = line, body = BODY, stats = STATS, near = near.removed == true, marked = marked.removed == true,
+        far = far.removed == true }
+    `);
+    expect(out).toMatchObject({
+      line: 'revive healed the player (was: infected); removed 2 zombies within 10 tiles',
+      body: { infected: false, bites: 0, health: 100, restored: 1 },
+      stats: { hunger: 0.4, thirst: 0.3 },
+      near: true,
+      marked: true,
+      far: false,
+    });
+  });
+
+  it('nozombies clears within its range only, 10 when none is given', () => {
+    const out = runLua(`
+      ${WORLD}
+      local TestKit = require('JevPlays/TestKit')
+      NEAR(105, 100); NEAR(125, 100); NEAR(140, 100)
+      local ten = TestKit.run(PLAYER, 'nozombies')
+      local thirty = TestKit.run(PLAYER, 'nozombies', 30)
+      return { ten = ten, thirty = thirty, left = #ZOMBIES }
+    `);
+    expect(out).toEqual({
+      ten: 'clearzombies removed 1 zombie within 10 tiles',
+      thirty: 'clearzombies removed 1 zombie within 30 tiles',
+      left: 1,
+    });
+  });
+
+  it('on a dead player, revive and clearzombies say plainly it is too late and how to go on', () => {
+    const out = runLua(`
+      ${WORLD}
+      local TestKit = require('JevPlays/TestKit')
+      function PLAYER:isDead() return true end
+      return { revive = TestKit.run(PLAYER, 'revive'), clear = TestKit.run(PLAYER, 'nozombies', 20) }
+    `) as { revive: string; clear: string };
+    expect(out.revive).toMatch(/^revive failed: the player is already dead .*新角色 \(CONTINUE WITH NEW CHARACTER\)/);
+    expect(out.clear).toMatch(/^clearzombies failed: the player is already dead/);
   });
 });

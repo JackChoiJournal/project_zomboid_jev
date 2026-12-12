@@ -1,20 +1,28 @@
 -- TEST ONLY. Puts the weapons the fight test needs into the player's inventory.
 -- The bridge writes Zomboid/Lua/JevPlays/testkit.txt (`npm run cmd -- testkit <kit>`):
 --   seq=1765467000123
+--   range=30            (optional, nozombies only: tiles, 1 to Rescue.MAX_RANGE; 10 when left out)
 --   kit=gun
+-- Kits: gun, emptygun, melee, all, clear (weapons), and two that keep a test going (Rescue.lua):
+--   revive     heal the player fully (wounds, bites, infection) and clear zombies within 10 tiles;
+--   nozombies  clear zombies within `range` tiles (`npm run cmd -- clearzombies [n]`).
 -- This is not a skill: it is not in Action.SKILLS and never reaches the skill list Jev picks from.
 -- Every item it adds is marked in its modData, so `clear` takes back only what testkit added.
 -- Item names are from the B42 scripts (media/scripts/generated/items/weapon.txt, normal.txt).
 
 local Action = require('JevPlays/Action')
+local Rescue = require('JevPlays/Rescue')
 
 local TestKit = {}
 
 TestKit.FILE = 'JevPlays/testkit.txt'
 TestKit.MARK = 'JevPlaysTestkit'
 
--- No kit name is a prefix of another, so a cut-off kit line never reads as a different kit.
-TestKit.KITS = { gun = true, emptygun = true, melee = true, all = true, clear = true }
+-- No kit name is a prefix of another, so a cut-off kit line never reads as a different kit
+-- (that is why clearzombies is `nozombies` here: `clear` would be a prefix of it).
+TestKit.KITS = { gun = true, emptygun = true, melee = true, all = true, clear = true, revive = true,
+    nozombies = true }
+TestKit.REVIVE_RANGE = 10   -- revive clears zombies this close, as a scenario does before it starts
 
 -- What each kit adds: { full type, function that sets the item up (or nil) }.
 local ITEMS = {
@@ -51,8 +59,13 @@ function TestKit.parse(text, lastSeq)
     local seq = values.seq and string.match(values.seq, '^%d+$') and tonumber(values.seq)
     local kit = values.kit
     if not seq or seq <= 0 or not kit or not TestKit.KITS[kit] then return nil, 'incomplete' end
+    local range = nil
+    if values.range then
+        range = string.match(values.range, '^%d+$') and tonumber(values.range)
+        if not range or range < 1 or range > Rescue.MAX_RANGE then return nil, 'incomplete' end
+    end
     if lastSeq and seq <= lastSeq then return nil, 'stale' end
-    return { seq = seq, kit = kit }
+    return { seq = seq, kit = kit, range = range }
 end
 
 local function isMarked(item)
@@ -98,10 +111,34 @@ local function clear(player)
     return 'clear removed ' .. #removed .. ': ' .. table.concat(removed, ', ')
 end
 
+local function plural(n, word)
+    return n .. ' ' .. word .. (n == 1 and '' or 's')
+end
+
+local function revive(player)
+    local why = Rescue.danger(player) or 'nothing wrong'
+    if not Rescue.heal(player) then error('the game did not take RestoreToFullHealth') end
+    local gone = Rescue.clearZombies(player, TestKit.REVIVE_RANGE)
+    return string.format('revive healed the player (was: %s); removed %s within %d tiles', why,
+        plural(gone, 'zombie'), TestKit.REVIVE_RANGE)
+end
+
+local function noZombies(player, range)
+    range = range or TestKit.REVIVE_RANGE
+    return string.format('clearzombies removed %s within %d tiles', plural(Rescue.clearZombies(player, range), 'zombie'),
+        range)
+end
+
 --- Carry out one kit. Returns the result line (without the "[JevPlays] testkit: " prefix).
-function TestKit.run(player, kit)
+--- `range` is for nozombies only.
+function TestKit.run(player, kit, range)
+    if Rescue.isDead(player) then
+        return (kit == 'nozombies' and 'clearzombies' or kit) .. ' failed: ' .. Rescue.DEAD_ADVICE
+    end
     local ok, result = pcall(function()
         if kit == 'clear' then return clear(player) end
+        if kit == 'revive' then return revive(player) end
+        if kit == 'nozombies' then return noZombies(player, range) end
         return add(player, kit)
     end)
     if ok then return result end

@@ -7,6 +7,7 @@ import { StateSchema } from '../src/state.js';
 import {
   describeTestkitChange,
   formatTestkit,
+  isKit,
   nextTestkitSeq,
   parseTestkit,
   sendTestkit,
@@ -26,6 +27,17 @@ describe('testkit (test only)', () => {
     expect(parseTestkit('seq=12\nkit=empty')).toBeNull();
     expect(parseTestkit('seq=12\nkit=rocket\n')).toBeNull();
     expect(parseTestkit('kit=gun\n')).toBeNull();
+  });
+
+  it('revive and clearzombies (nozombies) carry an optional range before kit=, 1 to 50', () => {
+    expect(formatTestkit({ seq: 5, kit: 'nozombies', range: 30 })).toBe('seq=5\nrange=30\nkit=nozombies\n');
+    expect(parseTestkit('seq=5\nrange=30\nkit=nozombies\n')).toEqual({ seq: 5, kit: 'nozombies', range: 30 });
+    expect(parseTestkit(formatTestkit({ seq: 6, kit: 'revive' }))).toEqual({ seq: 6, kit: 'revive' });
+    expect(parseTestkit('seq=5\nrange=51\nkit=nozombies\n')).toBeNull();
+    expect(parseTestkit('seq=5\nrange=0\nkit=nozombies\n')).toBeNull();
+    expect(isKit('revive')).toBe(false); // sent by its own command, not `testkit revive`
+    expect(isSkill('revive')).toBe(false);
+    expect(isSkill('clearzombies')).toBe(false);
   });
 
   describe('files', () => {

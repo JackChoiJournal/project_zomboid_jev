@@ -1,24 +1,35 @@
 // Send one skill to the JevPlays mod by hand (M2):  npm run cmd -- flee
 // TEST ONLY:  npm run cmd -- testkit <kit>  puts test weapons in the inventory (testkit.ts).
 // TEST ONLY:  npm run cmd -- scenario <name> [times]  sets up a situation and runs a skill on it (scenario.ts).
+// TEST ONLY:  npm run cmd -- revive  heals the player and clears zombies within 10 tiles;
+//             npm run cmd -- clearzombies [tiles]  clears zombies nearby (testkit.ts).
 import 'dotenv/config';
 import { SKILLS, isSkill, sendCommand } from './action.js';
 import { ConfigError, loadConfig } from './config.js';
 import { MAX_TIMES, SCENARIOS, isScenario, isTimes, sendScenario } from './scenario.js';
-import { KITS, isKit, sendTestkit } from './testkit.js';
+import { KITS, MAX_RANGE, isKit, isRange, sendTestkit } from './testkit.js';
 
 const USAGE = [
   `usage: npm run cmd -- <${SKILLS.join('|')}>`,
   `       npm run cmd -- testkit <${KITS.join('|')}>   (test only)`,
   `       npm run cmd -- scenario <${SCENARIOS.join('|')}> [times 1-${MAX_TIMES}]   (test only)`,
+  `       npm run cmd -- revive   (test only: heal fully, clear zombies within 10 tiles)`,
+  `       npm run cmd -- clearzombies [tiles 1-${MAX_RANGE}, default 10]   (test only)`,
 ].join('\n');
 
 async function main() {
   const args = process.argv.slice(2).map((a) => a.trim().toLowerCase());
-  const mode = args[0] === 'testkit' ? 'testkit' : args[0] === 'scenario' ? 'scenario' : 'skill';
+  const mode =
+    args[0] === 'testkit' || args[0] === 'scenario' || args[0] === 'revive' || args[0] === 'clearzombies'
+      ? args[0]
+      : 'skill';
   const valid =
     mode === 'testkit'
       ? args.length === 2 && isKit(args[1]!)
+      : mode === 'revive'
+        ? args.length === 1
+      : mode === 'clearzombies'
+        ? args.length === 1 || (args.length === 2 && /^\d+$/.test(args[1]!) && isRange(Number(args[1])))
       : mode === 'scenario'
         ? (args.length === 2 || (args.length === 3 && args[1] !== 'all' && isTimes(Number(args[2])))) &&
           isScenario(args[1]!)
@@ -43,6 +54,13 @@ async function main() {
     const cmd = await sendTestkit(config.testkitFile, args[1] as (typeof KITS)[number]);
     console.log(`[cmd] seq=${cmd.seq} testkit=${cmd.kit} -> ${config.testkitFile}`);
     console.log('[cmd] the bridge prints "[JevPlays] testkit: ..." once the mod has done it.');
+    return;
+  }
+  if (mode === 'revive' || mode === 'clearzombies') {
+    const range = mode === 'clearzombies' && args.length === 2 ? Number(args[1]) : undefined;
+    const cmd = await sendTestkit(config.testkitFile, mode === 'revive' ? 'revive' : 'nozombies', range);
+    console.log(`[cmd] seq=${cmd.seq} ${mode}${cmd.range !== undefined ? ` ${cmd.range}` : ''} -> ${config.testkitFile}`);
+    console.log('[cmd] the bridge prints "[JevPlays] testkit: ..." once the mod has done it (console.txt too).');
     return;
   }
   if (mode === 'scenario') {

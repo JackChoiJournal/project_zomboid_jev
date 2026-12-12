@@ -119,7 +119,7 @@ local function readTestkit(player)
     local cmd = TestKit.parse(text, JevPlays.lastTestkitSeq)
     if not cmd then return end
     JevPlays.lastTestkitSeq = cmd.seq
-    local result = TestKit.run(player, cmd.kit)
+    local result = TestKit.run(player, cmd.kit, cmd.range)
     print('[JevPlays] testkit: ' .. result)
     JevPlays.testkit = { seq = cmd.seq, result = result }
 end
@@ -173,6 +173,12 @@ local function onTick()
     local player = getPlayer()
     if not player or player:isDead() then
         pcall(Skills.restoreCamera) -- a fight that held the camera will not end now
+        -- `revive` must still answer, if only to say it is too late.
+        if player and now - JevPlays.lastReadMs >= ACTION_INTERVAL_MS then
+            JevPlays.lastReadMs = now
+            local okK, errK = pcall(readTestkit, player)
+            if not okK then logThrottled('testkit', now, 'failed to read testkit: ' .. tostring(errK)) end
+        end
         -- A scenario still running must say the player died and clean up.
         if player and Scenario.running() then
             local okSc, errSc = pcall(Scenario.update, player, now, scenarioCtx)

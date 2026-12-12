@@ -1,5 +1,8 @@
 // TEST ONLY: put the weapons the fight test needs into the player's inventory.
 //   npm run cmd -- testkit <gun|emptygun|melee|all|clear>
+// and keep a test going (the mod's Rescue.lua, tsk_25):
+//   npm run cmd -- revive              heal fully (wounds, bites, infection), clear zombies within 10
+//   npm run cmd -- clearzombies [n]    clear zombies within n tiles (10 when left out, 1-MAX_RANGE)
 // Writes Zomboid/Lua/JevPlays/testkit.txt; the mod's TestKit.lua reads it. This is not a skill:
 // it is kept out of SKILLS (action.ts), so it never reaches the list Jev picks skills from.
 import { readFile } from 'node:fs/promises';
@@ -7,19 +10,36 @@ import { writeFileAtomic } from './action.js';
 import type { GameState } from './state.js';
 
 export const KITS = ['gun', 'emptygun', 'melee', 'all', 'clear'] as const;
-export type Kit = (typeof KITS)[number];
+/** Sent by their own commands (revive, clearzombies), not by `testkit <kit>`. No kit name is a
+ * prefix of another (the mod relies on it), so clearzombies travels as `nozombies`. */
+export const RESCUE_KITS = ['revive', 'nozombies'] as const;
+export type Kit = (typeof KITS)[number] | (typeof RESCUE_KITS)[number];
+/** clearzombies range limit: Rescue.MAX_RANGE in the mod. */
+export const MAX_RANGE = 50;
 
-export function isKit(s: string): s is Kit {
+export function isRange(n: number): boolean {
+  return Number.isInteger(n) && n >= 1 && n <= MAX_RANGE;
+}
+
+/** A kit `testkit <kit>` may send. */
+export function isKit(s: string): s is (typeof KITS)[number] {
   return (KITS as readonly string[]).includes(s);
+}
+
+function isAnyKit(s: string): s is Kit {
+  return isKit(s) || (RESCUE_KITS as readonly string[]).includes(s);
 }
 
 export interface TestkitCommand {
   seq: number;
   kit: Kit;
+  /** nozombies only: tiles. */
+  range?: number;
 }
 
+/** range goes before kit, so a file cut short never carries a whole kit with half a range. */
 export function formatTestkit(cmd: TestkitCommand): string {
-  return `seq=${cmd.seq}\nkit=${cmd.kit}\n`;
+  return `seq=${cmd.seq}\n${cmd.range !== undefined ? `range=${cmd.range}\n` : ''}kit=${cmd.kit}\n`;
 }
 
 /** Same rules as TestKit.parse in the mod: seq and a known kit, or null (half-written). */
@@ -31,8 +51,11 @@ export function parseTestkit(text: string): TestkitCommand | null {
   }
   const seq = /^\d+$/.test(values.seq ?? '') ? Number(values.seq) : NaN;
   const kit = values.kit ?? '';
-  if (!Number.isSafeInteger(seq) || seq <= 0 || !isKit(kit)) return null;
-  return { seq, kit };
+  if (!Number.isSafeInteger(seq) || seq <= 0 || !isAnyKit(kit)) return null;
+  if (values.range === undefined) return { seq, kit };
+  const range = /^\d+$/.test(values.range) ? Number(values.range) : NaN;
+  if (!isRange(range)) return null;
+  return { seq, kit, range };
 }
 
 /** One more than the seq in testkit.txt, or the time in ms when there is no readable file. */
@@ -48,8 +71,8 @@ export async function nextTestkitSeq(file: string, now: () => number = Date.now)
   return cmd ? cmd.seq + 1 : now();
 }
 
-export async function sendTestkit(file: string, kit: Kit): Promise<TestkitCommand> {
-  const cmd = { seq: await nextTestkitSeq(file), kit };
+export async function sendTestkit(file: string, kit: Kit, range?: number): Promise<TestkitCommand> {
+  const cmd: TestkitCommand = { seq: await nextTestkitSeq(file), kit, ...(range !== undefined ? { range } : {}) };
   await writeFileAtomic(file, formatTestkit(cmd));
   return cmd;
 }
