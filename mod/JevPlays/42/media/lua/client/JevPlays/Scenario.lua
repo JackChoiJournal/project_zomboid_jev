@@ -454,58 +454,32 @@ end
 ----------------------------------------------------------------------------------------------
 -- The banner at the top of the screen (Banner.lua, tsk_28): what runs, what it tests, how it went.
 
--- What each scenario tests, in a sentence.
+-- What each scenario tests, in a sentence. On-screen text is ASCII only: Kahlua's lexer keeps one
+-- byte per source character, so any non-ASCII string literal comes out garbled (tsk_30).
 Scenario.DESC = {
-    gun = '戰鬥：只有一把有子彈的槍（fight 目前不用槍），要回報沒武器、不開槍',
-    ['melee-walk'] = '戰鬥：給球棒，殭屍在 4 格外，要走過去打死',
-    emptygun = '戰鬥：只有一把空槍，要回報沒武器',
-    ['downed-mixed'] = '戰鬥：一隻倒地、一隻站著，要先打站著的',
-    ['downed-only'] = '戰鬥：只有一隻倒地的殭屍，要走過去打死',
-    crawler = '戰鬥：一隻爬行、一隻站著，爬行的也要先處理',
-    stomp = '戰鬥：只有槍、殭屍倒地，要用踩的踩死、不開槍',
-    door = '戰鬥：殭屍在關著的門後，不能去打它',
-    flee = '逃跑：附近 3 隻殭屍，要跑開 8 格以上、不被咬',
-    cornered = '逃跑：背後是牆，殭屍從空曠那邊來，要繞開跑走',
-    loot = '搜刮：3 格外的箱子，要拿蘋果、水瓶、球棒，不拿破布',
-    eat = '吃：角色餓了，背包有蘋果，要吃下去',
-    drink = '喝：角色渴了，背包有水瓶，要喝下去',
-    idle = '待機：10 秒內待在原地不動',
+    gun = 'Fight: only a loaded gun (fight does not use guns), so it must report no weapon and not shoot',
+    ['melee-walk'] = 'Fight: a baseball bat, a zombie 4 tiles away; walk up and kill it',
+    emptygun = 'Fight: only an empty gun; must report no weapon',
+    ['downed-mixed'] = 'Fight: one zombie down, one standing; hit the standing one first',
+    ['downed-only'] = 'Fight: one zombie on the ground; walk up and kill it',
+    crawler = 'Fight: a crawler and a standing zombie; deal with the crawler too',
+    stomp = 'Fight: only a gun, a zombie on the ground; stomp it, no shooting',
+    door = 'Fight: a zombie behind a closed door; must leave it alone',
+    flee = 'Flee: 3 zombies nearby; run 8+ tiles away, no bites',
+    cornered = 'Flee: wall behind, zombies from the open side; get round them and away',
+    loot = 'Loot: a crate 3 tiles away; take apple, water bottle, bat; leave the rags',
+    eat = 'Eat: hungry, an apple in the bag; eat it',
+    drink = 'Drink: thirsty, a water bottle in the bag; drink it',
+    idle = 'Idle: stay put for 10 seconds',
 }
 
--- The usual reasons, in Chinese; others are shown as the log has them.
-local CN_REASON = {
-    { 'moved less than', '跑不到 8 格' },
-    { 'bitten while fleeing', '逃跑時被咬' },
-    { 'the zombies are no farther away', '殭屍沒有變遠' },
-    { 'player died', '角色死了' },
-    { 'no free squares', '找不到位置放殭屍' },
-    { 'no squares where fight', '找不到 fight 看得到的位置放殭屍' },
-    { 'no wall', '附近沒有適合的牆' },
-    { 'no door', '附近沒有門' },
-    { 'did not walk', '沒有走過去' },
-    { 'did not take', '漏拿東西' },
-    { 'hunger did not go down', '飢餓沒有下降' },
-    { 'thirst did not go down', '口渴沒有下降' },
-    { 'the player moved', '角色移動了' },
-    { 'wait ended by itself', '待機自己結束了' },
-    { 'expected done', '技能沒有正常完成' },
-    { 'expected failed: no usable weapon', '應該回報沒武器' },
-    { 'a shot went off', '開了槍' },
-    { 'still running after', '超過時間還沒完成' },
-    { 'the player carries weapons', '角色身上有自己的武器' },
-    { 'replaced', '被新的指令取代' },
-}
-
---- 'PASS' / 'FAIL：<why>' / 'SKIP：<why>' from a result line 'PASS (...)' / 'FAIL (why; facts)'.
+--- 'PASS' / 'FAIL: <why>' / 'SKIP: <why>' from a result line 'PASS (...)' / 'FAIL (why; facts)'.
 function Scenario.shortResult(line)
     local kind = string.match(line or '', '^(%u+)') or '?'
     if kind == 'PASS' then return 'PASS' end
-    local why = string.match(line, '^%u+ %((.-)[;)]') or string.match(line, '^%u+ %((.*)%)$') or ''
-    for _, r in ipairs(CN_REASON) do
-        if string.sub(why, 1, #r[1]) == r[1] then why = r[2]; break end
-    end
-    if #why > 60 then why = string.sub(why, 1, 57) .. '...' end
-    return kind .. '：' .. why
+    local inner = string.match(line, '^%u+ %((.*)%)$') or ''
+    local why = string.match(inner, '^(.-);') or inner
+    return kind .. ': ' .. why
 end
 
 local function resultColor(text)
@@ -525,7 +499,7 @@ local function queuedText()
         local t = tonumber(p.times) or 1
         names[#names + 1] = p.name .. ((p.name ~= 'all' and t > 1) and (' x' .. t) or '')
     end
-    return '下一個：' .. table.concat(names, '、')
+    return 'Next: ' .. table.concat(names, ', ')
 end
 
 -- Hits on spawned zombies, in order, from the game's own events.
@@ -566,6 +540,46 @@ end
 
 -- The crate the loot scenario placed: { object, square, key } while it stands.
 local crate = nil
+
+--- The inventory and loot windows: closed for every scenario but loot (tsk_28).
+--- For loot they are pinned open on the crate (tsk_30): an unpinned ISInventoryPage collapses to
+--- its title bar about 2 s after the mouse leaves it (ISInventoryPage:onMouseMoveOutside /
+--- update), and the loot pane shows whatever container the player faces. Their pin is put back
+--- when they close.
+Scenario.LOOT_WINDOW_MS = 60000   -- how long the loot pane keeps the crate selected
+local pinWas = nil   -- { [window] = pin } while scenario pinned them
+
+local function windows()
+    local ok, inv, loot = pcall(function() return getPlayerInventory(0), getPlayerLoot(0) end)
+    if not ok then return {} end
+    return { inv, loot }
+end
+
+local function showInventory(on, crateContainer)
+    for _, w in ipairs(windows()) do
+        pcall(function()
+            if on then
+                pinWas = pinWas or {}
+                if pinWas[w] == nil then pinWas[w] = w.pin == true end
+                if w.setPinned then w:setPinned() end
+                w.isCollapsed = false
+                w:setVisible(true)
+            else
+                if pinWas and pinWas[w] == false and w.collapse then w:collapse() end
+                w:setVisible(false)
+            end
+        end)
+    end
+    if not on then pinWas = nil end
+    if on and crateContainer then
+        pcall(function()
+            local loot = getPlayerLoot(0)
+            loot:setForceSelectedContainer(crateContainer, Scenario.LOOT_WINDOW_MS)
+            if ISInventoryPage and ISInventoryPage.dirtyUI then ISInventoryPage.dirtyUI() end
+        end)
+    end
+end
+Scenario.showInventory = showInventory
 
 local function removeCrate()
     if not crate then return false end
@@ -632,6 +646,7 @@ local function placeCrate(run, player)
     hideOtherContainers(player, key)
     log(string.format('scenario %s: placed a crate at %d,%d with %d items', run.def.name, sq:getX(), sq:getY(),
         #Scenario.CRATE_ITEMS))
+    showInventory(true, container)
 end
 
 local function setNeeds(player, needs)
@@ -683,15 +698,6 @@ local function marked(container)
     return ok and out or {}
 end
 
---- The inventory and loot windows: closed for every scenario but loot (tsk_28).
-local function showInventory(on)
-    pcall(function()
-        local inv, loot = getPlayerInventory(0), getPlayerLoot(0)
-        if inv then inv:setVisible(on) end
-        if loot then loot:setVisible(on) end
-    end)
-end
-Scenario.showInventory = showInventory
 
 --- Put the player back where the command started (current.home) when it is more than HOME_SLACK off.
 local function goHome(player, name)
@@ -723,7 +729,7 @@ local function setUp(run, player)
     -- Every run starts where the scenario started: after flee the player stands wherever it ran to,
     -- which may leave no room for the next run's zombies.
     goHome(player, run.def.name)
-    showInventory(run.def.crate == true)
+    if not run.def.crate then showInventory(false) end
     if run.def.wall then
         -- Each wall spot is tried for real: stand there, then see whether the zombies fit on the open
         -- side. One that does not is passed over; none at all is a SKIP, back where it started.
@@ -924,7 +930,7 @@ local function endScenario(run, player, ctx, ok, line)
     lastResult = { label = label, text = Scenario.shortResult(line) }
     current.run = nil
     -- What this one placed goes before the next one sets up.
-    removeCrate()
+    if removeCrate() then showInventory(false) end
     unhideContainers()
     blockAutoDrink(false)
 end
@@ -954,14 +960,14 @@ function Scenario.finish(player, now, ctx, why)
         local line = string.format('scenario %s: %d/%d PASS', label, current.passed, current.ran)
         if current.skipped > 0 then line = line .. string.format(' (%d skipped)', current.skipped) end
         say(ctx, line)
-        done = string.format('%s 完成：%d/%d PASS', label, current.passed, current.ran)
-            .. (current.skipped > 0 and string.format('（%d 個 SKIP）', current.skipped) or '')
+        done = string.format('%s done: %d/%d PASS', label, current.passed, current.ran)
+            .. (current.skipped > 0 and string.format(' (%d skipped)', current.skipped) or '')
         done = { text = done, color = current.passed == current.ran and Banner.GREEN or Banner.RED }
     elseif why then
-        done = { text = current.name .. ' 已停止：' .. Scenario.shortResult('STOP (' .. why .. ')'):gsub('^STOP：', ''),
+        done = { text = current.name .. ' stopped: ' .. why,
             color = Banner.RED }
     elseif lastResult then
-        done = { text = current.name .. ' 完成：' .. lastResult.text, color = resultColor(lastResult.text) }
+        done = { text = current.name .. ' done: ' .. lastResult.text, color = resultColor(lastResult.text) }
     end
     if done then
         local out = { done }
@@ -978,7 +984,7 @@ function Scenario.running()
     return current ~= nil
 end
 
-local PHASE = { setup = '設置中', settling = '設置中', fighting = '執行中' }
+local PHASE = { setup = 'setting up', settling = 'setting up', fighting = 'running' }
 
 --- What the banner says while a command runs: { { text, color }, ... }, or nil.
 function Scenario.bannerLines(now)
@@ -988,19 +994,19 @@ function Scenario.bannerLines(now)
     local def = current.queue[index] or {}
     local title
     if current.name == 'all' then
-        title = string.format('all %d/%d：%s', index, #current.queue, def.name or '')
+        title = string.format('all %d/%d: %s', index, #current.queue, def.name or '')
     elseif current.times > 1 then
         title = string.format('%s %d/%d', current.name, index, current.times)
     else
         title = current.name
     end
-    title = title .. ' · ' .. (run and PHASE[run.phase] or '準備中')
-    local out = { { text = '測試 ' .. title, color = Banner.WHITE } }
+    title = title .. ' - ' .. (run and PHASE[run.phase] or 'starting')
+    local out = { { text = 'Test ' .. title, color = Banner.WHITE } }
     if Scenario.DESC[def.name] then out[#out + 1] = { text = Scenario.DESC[def.name], color = Banner.GREY } end
     if lastResult and now then
         lastResult.untilMs = lastResult.untilMs or (now + Scenario.RESULT_MS)
         if now < lastResult.untilMs then
-            out[#out + 1] = { text = '上一次 ' .. lastResult.label .. '：' .. lastResult.text, color = resultColor(lastResult.text) }
+            out[#out + 1] = { text = 'Last: ' .. lastResult.label .. ': ' .. lastResult.text, color = resultColor(lastResult.text) }
         end
     end
     local q = queuedText()

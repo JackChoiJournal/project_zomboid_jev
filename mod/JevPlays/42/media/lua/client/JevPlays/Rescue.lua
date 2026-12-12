@@ -16,7 +16,7 @@ Rescue.SAFE_HEALTH = 50   -- overall body health (0-100) under which the player 
 Rescue.MAX_RANGE = 50     -- clearzombies range limit, so one command never walks a huge area
 Rescue.DEAD_ADVICE = 'the player is already dead and the game cannot bring them back '
     .. '(it made a corpse and deleted this character\'s save); on the death screen click '
-    .. '新角色 (CONTINUE WITH NEW CHARACTER) to go on in the same world'
+    .. 'CONTINUE WITH NEW CHARACTER to go on in the same world'
 
 local function bodyDamage(player)
     local ok, bd = pcall(function() return player:getBodyDamage() end)

@@ -2226,13 +2226,21 @@ const BODY = String.raw`
 `;
 
 // The character's inventory and loot windows (ISInventoryPage), open to begin with.
+// Like ISInventoryPage: unpinned, collapsed; setPinned / collapse flip the pin.
 const WINDOWS = `
-  INV_WINDOW = { visible = true }
-  LOOT_WINDOW = { visible = true }
-  function INV_WINDOW:setVisible(b) self.visible = b end
-  function LOOT_WINDOW:setVisible(b) self.visible = b end
+  local function window()
+    local w = { visible = true, pin = false, isCollapsed = true }
+    function w:setVisible(b) self.visible = b end
+    function w:setPinned() self.pin = true end
+    function w:collapse() self.pin = false end
+    function w:setForceSelectedContainer(c, ms) self.forced, self.forcedMs = c, ms end
+    return w
+  end
+  INV_WINDOW, LOOT_WINDOW = window(), window()
   getPlayerInventory = function(n) return INV_WINDOW end
   getPlayerLoot = function(n) return LOOT_WINDOW end
+  DIRTY = 0
+  ISInventoryPage = { dirtyUI = function() DIRTY = DIRTY + 1 end }
 `;
 
 describe('Scenario.lua (test only)', () => {
@@ -2684,8 +2692,9 @@ describe('Scenario.lua (test only)', () => {
       State.findContainers = function() return { { key = 'other' }, { key = '103,100,0,0,0' } } end
       local reported, started, ctx = RUN('loot', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
       Scenario.update(PLAYER, NOW, ctx)
-      local windowsDuring = INV_WINDOW.visible and LOOT_WINDOW.visible
       local crate = CRATES[1]
+      local windowsDuring = INV_WINDOW.visible and LOOT_WINDOW.visible and INV_WINDOW.pin and LOOT_WINDOW.pin
+        and not LOOT_WINDOW.isCollapsed and LOOT_WINDOW.forced == crate.box and DIRTY > 0
       local hiddenDuring = State.lootedContainers['other'] == true
       local crateFree = State.lootedContainers['103,100,0,0,0'] == nil
       NOW = 600; Scenario.update(PLAYER, NOW, ctx)
@@ -2704,12 +2713,14 @@ describe('Scenario.lua (test only)', () => {
       return { reported = reported, sprite = crate.sprite, explored = crate.box.explored,
         x = crate.square.x, y = crate.square.y, removed = crate.removed == true, hiddenDuring = hiddenDuring,
         crateFree = crateFree, hiddenAfter = State.lootedContainers['other'] == true, inv = MARKED(),
-        windowsDuring = windowsDuring, windowsAfter = INV_WINDOW.visible or LOOT_WINDOW.visible }
+        windowsDuring = windowsDuring, windowsAfter = INV_WINDOW.visible or LOOT_WINDOW.visible,
+        pinAfter = INV_WINDOW.pin or LOOT_WINDOW.pin }
     `) as Record<string, unknown> & { reported: string[] };
     expect(out).toMatchObject({ sprite: 'carpentry_01_19', explored: true, x: 103, y: 100, removed: true,
       hiddenDuring: true, crateFree: true, hiddenAfter: false, inv: 0 });
     // tsk_28: the inventory and loot windows are open for loot and closed when it ends
-    expect(out).toMatchObject({ windowsDuring: true, windowsAfter: false });
+    // tsk_30: pinned open (an unpinned page collapses to its title bar) with the crate selected; the pin put back
+    expect(out).toMatchObject({ windowsDuring: true, windowsAfter: false, pinAfter: false });
     expect(out.reported[0]).toBe(
       'scenario loot: PASS (loot done after 4 s: took 3 item(s); moved 0.0 tiles; took Base.Apple, Base.BaseballBat, Base.WaterBottle; left Base.RippedSheets)',
     );
@@ -3108,22 +3119,22 @@ describe('Scenario.lua (test only)', () => {
         return { seen = seen, windows = windows, reported = reported }
       `) as { seen: Record<'setup' | 'running' | 'result' | 'queued' | 'summary', string[]>; windows: boolean; reported: string[] };
       expect(out.windows).toBe(false);
-      expect(out.seen.setup).toEqual(['測試 idle 1/2 · 設置中', '待機：10 秒內待在原地不動']);
-      expect(out.seen.running).toEqual(['測試 idle 1/2 · 執行中', '待機：10 秒內待在原地不動']);
-      expect(out.seen.result[0]).toMatch(/^測試 idle 2\/2 · /);
-      expect(out.seen.result).toContain('上一次 idle (1/2)：PASS');
-      expect(out.seen.queued).toContain('下一個：flee x3');
+      expect(out.seen.setup).toEqual(['Test idle 1/2 - setting up', 'Idle: stay put for 10 seconds']);
+      expect(out.seen.running).toEqual(['Test idle 1/2 - running', 'Idle: stay put for 10 seconds']);
+      expect(out.seen.result[0]).toMatch(/^Test idle 2\/2 - /);
+      expect(out.seen.result).toContain('Last: idle (1/2): PASS');
+      expect(out.seen.queued).toContain('Next: flee x3');
       expect(out.reported[2]).toBe('scenario idle x2: 2/2 PASS');
       // the queued flee starts at once, so its banner replaces the summary
-      expect(out.seen.summary[0]).toMatch(/^測試 flee 1\/3 · /);
-      expect(out.seen.summary).toContain('逃跑：附近 3 隻殭屍，要跑開 8 格以上、不被咬');
+      expect(out.seen.summary[0]).toMatch(/^Test flee 1\/3 - /);
+      expect(out.seen.summary).toContain('Flee: 3 zombies nearby; run 8+ tiles away, no bites');
     });
 
     it('a summary stays 15 s, and paused time does not count', () => {
       const out = runLua(`
         local Banner = require('JevPlays/Banner')
         local seen = {}
-        Banner.set({ { text = 'idle x2 完成：2/2 PASS' } }, 15000, 0)
+        Banner.set({ { text = 'idle x2 done: 2/2 PASS' } }, 15000, 0)
         Banner.update(0, false)
         Banner.update(10000, true)      -- paused at 0..10 s: the 15 s now end at 25 s
         Banner.update(20000, false); seen[1] = #Banner.texts()
@@ -3149,10 +3160,10 @@ describe('Scenario.lua (test only)', () => {
         return { banner = Banner.texts(), running = Scenario.running() }
       `) as { banner: string[]; running: boolean };
       expect(out.running).toBe(false);
-      expect(out.banner).toEqual(['idle 完成：FAIL：待機自己結束了']);
+      expect(out.banner).toEqual(['idle done: FAIL: wait ended by itself (done)']);
     });
 
-    it('puts the usual reasons in Chinese and keeps others as they are', () => {
+    it('shortens a result line to PASS, or FAIL / SKIP and the reason', () => {
       const out = runLua(`
         local Scenario = require('JevPlays/Scenario')
         return {
@@ -3163,10 +3174,58 @@ describe('Scenario.lua (test only)', () => {
           Scenario.shortResult('FAIL (something new; facts)'),
         }
       `) as string[];
-      expect(out).toEqual(['PASS', 'FAIL：跑不到 8 格', 'FAIL：找不到位置放殭屍', 'SKIP：附近沒有門', 'FAIL：something new']);
+      expect(out).toEqual(['PASS', 'FAIL: moved less than 8 tiles',
+      'FAIL: no free squares in a clear line from the player for the zombies',
+      'SKIP: no door with a free square behind it within 5 tiles', 'FAIL: something new']);
     });
 
-    it('every scenario has a Chinese description', () => {
+    it('every string literal in the mod Lua is ASCII (tsk_30: Kahlua garbles the rest)', () => {
+    const bad: string[] = [];
+    for (const f of readdirSync(modDir).filter((n) => n.endsWith('.lua'))) {
+      readFileSync(path.join(modDir, f), 'utf8').split('\n').forEach((line, i) => {
+        const code = line.replace(/--.*$/, '');
+        if (/[^\x00-\x7f]/.test(code)) bad.push(`${f}:${i + 1}`);
+      });
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it('wraps long lines so every line fits inside the box, at most 80% of the screen', () => {
+    const out = runLua(`
+      local Banner = require('JevPlays/Banner')
+      local measure = function(t) return #t * 11 end     -- 11 px a character
+      local res = {}
+      for _, sw in ipairs({ 1280, 1920, 3840, 400 }) do
+        Banner.set({
+          { text = 'Test cornered 3/5 - running' },
+          { text = 'Flee: wall behind, zombies from the open side; get round them and away, ' ..
+            'and this sentence goes on much longer than any screen is wide so it has to wrap ' ..
+            'over several lines before it ends' },
+          { text = 'FAIL: ' .. string.rep('x', 400) },
+        }, nil, 0)
+        local b = Banner.box(sw, measure, 20)
+        local fits, widest = true, 0
+        for _, l in ipairs(b.lines) do
+          local w = measure(l.text)
+          widest = math.max(widest, w)
+          if Banner.PAD + w > b.w - Banner.PAD then fits = false end
+        end
+        res[#res + 1] = { sw = sw, w = b.w, h = b.h, n = #b.lines, fits = fits, x = b.x,
+          share = b.w / sw, tight = b.w - 2 * Banner.PAD - widest }
+      end
+      return res
+    `) as { sw: number; w: number; h: number; n: number; fits: boolean; x: number; share: number; tight: number }[];
+    for (const b of out) {
+      expect(b.fits).toBe(true);
+      expect(b.share).toBeLessThanOrEqual(0.8);
+      expect(b.tight).toBeLessThan(1);            // the box is as wide as its widest line
+      expect(b.h).toBe(b.n * 20 + 24);            // height from the number of lines
+      expect(b.x).toBe(Math.floor((b.sw - b.w) / 2));
+      expect(b.n).toBeGreaterThan(3);             // the long lines wrapped
+    }
+  });
+
+  it('every scenario has a description', () => {
       const out = runLua(`
         local Scenario = require('JevPlays/Scenario')
         local missing = {}
@@ -3190,10 +3249,10 @@ describe('Scenario.lua (test only)', () => {
         }
       `) as string[];
       expect(out).toEqual([
-        'revive：已補滿血（原本 bitten 1），清掉 10 格內 2 隻殭屍',
-        'revive：已補滿血（本來沒事），清掉 10 格內 0 隻殭屍',
-        'clearzombies：清掉 20 格內 1 隻殭屍',
-        'clearzombies 失敗：角色已死，請在死亡畫面按「新角色」',
+        'revive: healed (was: bitten 1); removed 2 zombies within 10 tiles',
+        'revive: healed (was: nothing wrong); removed 0 zombies within 10 tiles',
+        'clearzombies: removed 1 zombies within 20 tiles',
+        'clearzombies failed: the player is dead; click CONTINUE WITH NEW CHARACTER on the death screen',
         'none',
       ]);
     });
@@ -3301,7 +3360,7 @@ describe('Rescue.lua and the revive / clearzombies kits (test only, tsk_25)', ()
       function PLAYER:isDead() return true end
       return { revive = TestKit.run(PLAYER, 'revive'), clear = TestKit.run(PLAYER, 'nozombies', 20) }
     `) as { revive: string; clear: string };
-    expect(out.revive).toMatch(/^revive failed: the player is already dead .*新角色 \(CONTINUE WITH NEW CHARACTER\)/);
+    expect(out.revive).toMatch(/^revive failed: the player is already dead .*click CONTINUE WITH NEW CHARACTER/);
     expect(out.clear).toMatch(/^clearzombies failed: the player is already dead/);
   });
 });

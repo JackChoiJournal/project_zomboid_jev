@@ -154,18 +154,18 @@ function TestKit.bannerLine(kit, result)
     local name = kit == 'revive' and 'revive' or 'clearzombies'
     local Banner = require('JevPlays/Banner')
     if string.find(result, ' failed: ', 1, true) then
-        local why = string.find(result, 'already dead', 1, true) and '角色已死，請在死亡畫面按「新角色」'
+        local why = string.find(result, 'already dead', 1, true)
+            and 'the player is dead; click CONTINUE WITH NEW CHARACTER on the death screen'
             or string.match(result, ' failed: (.*)$')
-        return { text = name .. ' 失敗：' .. why, color = Banner.RED }
+        return { text = name .. ' failed: ' .. why, color = Banner.RED }
     end
     local n, r = string.match(result, 'removed (%d+) zombies? within (%d+) tiles')
     if kit == 'revive' then
         local was = string.match(result, '%(was: (.-)%)') or ''
-        was = was == 'nothing wrong' and '本來沒事' or ('原本 ' .. was)
-        return { text = string.format('revive：已補滿血（%s），清掉 %s 格內 %s 隻殭屍', was, r or '?', n or '?'),
+        return { text = string.format('revive: healed (was: %s); removed %s zombies within %s tiles', was, n or '?', r or '?'),
             color = Banner.GREEN }
     end
-    return { text = string.format('clearzombies：清掉 %s 格內 %s 隻殭屍', r or '?', n or '?'), color = Banner.GREEN }
+    return { text = string.format('clearzombies: removed %s zombies within %s tiles', n or '?', r or '?'), color = Banner.GREEN }
 end
 
 function TestKit.readFile()

@@ -12,7 +12,7 @@ local Banner = {}
 
 Banner.TOP = 24          -- pixels from the top of the screen
 Banner.PAD = 12          -- pixels round the text
-Banner.FONT = 'Large'    -- UIFont: readable at 1080p, and the game's Chinese fonts cover it
+Banner.FONT = 'Large'    -- UIFont: readable at 1080p
 
 -- Colours: { r, g, b }
 Banner.WHITE = { 1, 1, 1 }
@@ -48,24 +48,65 @@ local function font()
     return (UIFont and UIFont[Banner.FONT]) or (UIFont and UIFont.Large)
 end
 
+Banner.MAX_SHARE = 0.8   -- the box is never wider than this share of the screen
+
+--- Cut text to fit maxW with '...' on the end (a single word too long for a line).
+local function cut(text, measure, maxW)
+    if measure(text) <= maxW then return text end
+    local n = #text
+    while n > 0 and measure(string.sub(text, 1, n) .. '...') > maxW do n = n - 1 end
+    return string.sub(text, 1, n) .. '...'
+end
+
+--- Wrap lines to fit maxW pixels of text, word by word. measure(text) gives a text's width.
+--- Returns the wrapped lines ({ text, color }) and the widest one's width.
+function Banner.layout(input, measure, maxW)
+    local out, widest = {}, 0
+    local function add(text, color)
+        text = cut(text, measure, maxW)
+        out[#out + 1] = { text = text, color = color }
+        widest = math.max(widest, measure(text))
+    end
+    for _, l in ipairs(input) do
+        local cur = nil
+        for word in string.gmatch(l.text, '%S+') do
+            local try = cur and (cur .. ' ' .. word) or word
+            if cur and measure(try) > maxW then
+                add(cur, l.color)
+                cur = word
+            else
+                cur = try
+            end
+        end
+        if cur then add(cur, l.color) end
+    end
+    return out, widest
+end
+
+--- The box for the current lines on a screen sw pixels wide: { x, y, w, h, lines, lineH }.
+function Banner.box(sw, measure, lineH)
+    local maxW = math.floor(sw * Banner.MAX_SHARE) - Banner.PAD * 2
+    local wrapped, widest = Banner.layout(lines, measure, maxW)
+    local w = math.ceil(widest) + Banner.PAD * 2
+    local h = #wrapped * lineH + Banner.PAD * 2
+    return { x = math.floor((sw - w) / 2), y = Banner.TOP, w = w, h = h, lines = wrapped, lineH = lineH }
+end
+
 local function draw(self)
     if #lines == 0 then return end
     local tm = getTextManager()
     local f = font()
-    local lh = tm:getFontHeight(f)
-    local w = 0
-    for _, l in ipairs(lines) do w = math.max(w, tm:MeasureStringX(f, l.text)) end
-    local bw, bh = w + Banner.PAD * 2, #lines * lh + Banner.PAD * 2
-    local sw = getCore():getScreenWidth()
-    self:setX(math.floor((sw - bw) / 2))
-    self:setY(Banner.TOP)
-    self:setWidth(bw)
-    self:setHeight(bh)
-    self:drawRect(0, 0, bw, bh, 0.8, 0.05, 0.05, 0.05)
-    self:drawRectBorder(0, 0, bw, bh, 0.9, 0.6, 0.6, 0.6)
-    for i, l in ipairs(lines) do
+    local b = Banner.box(getCore():getScreenWidth(), function(t) return tm:MeasureStringX(f, t) end,
+        tm:getFontHeight(f))
+    self:setX(b.x)
+    self:setY(b.y)
+    self:setWidth(b.w)
+    self:setHeight(b.h)
+    self:drawRect(0, 0, b.w, b.h, 0.8, 0.05, 0.05, 0.05)
+    self:drawRectBorder(0, 0, b.w, b.h, 0.9, 0.6, 0.6, 0.6)
+    for i, l in ipairs(b.lines) do
         local c = l.color or Banner.WHITE
-        self:drawTextCentre(l.text, bw / 2, Banner.PAD + (i - 1) * lh, c[1], c[2], c[3], 1, f)
+        self:drawText(l.text, Banner.PAD, Banner.PAD + (i - 1) * b.lineH, c[1], c[2], c[3], 1, f)
     end
 end
 
