@@ -2798,6 +2798,75 @@ describe('Scenario.lua (test only)', () => {
     expect(out.reported).toHaveLength(3);
   });
 
+  it('drink (tsk_26): the game auto-drink is held off while the scenario sets thirst, then let go', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local hooks = {}
+      Hook = { AutoDrink = {
+        Add = function(f) hooks[#hooks + 1] = f end,
+        Remove = function(f) for i, h in ipairs(hooks) do if h == f then table.remove(hooks, i) end end end,
+      } }
+      local reported, _, ctx = RUN('drink', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      local during = #hooks
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      STATS.thirst = STATS.thirst - 0.4
+      SKILL.status, SKILL.reason, SKILL.endMs, SKILL.kind = 'done', 'drink finished', 9600, 'drink'
+      NOW = 9600; Scenario.update(PLAYER, NOW, ctx)
+      local afterRun = #hooks
+      NOW = 11000; Scenario.update(PLAYER, NOW, ctx)
+      return { during = during, afterRun = afterRun, after = #hooks, line = reported[1] }
+    `) as { during: number; afterRun: number; after: number; line: string };
+    expect(out).toMatchObject({ during: 1, afterRun: 0, after: 0 });
+    expect(out.line).toMatch(/^scenario drink: PASS/);
+  });
+
+  it('repeat (tsk_26): each run starts where the scenario started, so flee has room again', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local moves = {}
+      function PLAYER:teleportTo(x, y, z) moves[#moves + 1] = { x = x, y = y }; self.x, self.y = x, y end
+      local homeX, homeY = PLAYER.x, PLAYER.y
+      local reported, _, ctx = RUN('flee', 2, function(n) return { name = n, status = 'running', startMs = NOW } end)
+      Scenario.update(PLAYER, NOW, ctx)                     -- run 1: set up where it stands
+      local first = #moves
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      PLAYER.x = PLAYER.x - 12
+      SKILL.status, SKILL.reason, SKILL.endMs = 'done', 'arrived', 5600
+      NOW = 5600; Scenario.update(PLAYER, NOW, ctx)
+      NOW = 7000; Scenario.update(PLAYER, NOW, ctx)        -- run 2: set up, back home first
+      return { first = first, moves = moves, homeX = homeX, homeY = homeY, x = PLAYER.x, reported = reported,
+        log = LOG }
+    `) as { first: number; moves: { x: number; y: number }[]; homeX: number; homeY: number; x: number;
+      reported: string[]; log: string[] };
+    expect(out.first).toBe(0);
+    expect(out.moves).toEqual([{ x: out.homeX, y: out.homeY }]);
+    expect(out.x).toBe(out.homeX);
+    expect(out.reported[0]).toMatch(/^scenario flee \(1\/2\): PASS/);
+    expect(out.log.some((l) => l.includes('scenario flee: moved the player back 12.0 tiles to where the scenario started'))).toBe(true);
+  });
+
+  it('a new scenario sent in the gap after the last run (tsk_26) still gets the N/M PASS line', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local reported, _, ctx = RUN('idle', 2, function(n) return { name = n, status = 'running', startMs = NOW } end)
+      for _ = 1, 50 do
+        NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx)
+        if #reported == 2 then break end                      -- run 2 judged; the summary waits for the gap
+      end
+      Scenario.start('idle', 2, PLAYER, NOW, ctx, 1)
+      return { reported = reported }
+    `) as { reported: string[] };
+    expect(out.reported).toHaveLength(3);
+    expect(out.reported[2]).toBe('scenario idle x2: 2/2 PASS');
+  });
+
   it('all skips every scenario when the player carries a weapon of their own, and sums up', () => {
     const out = runLua(`
       ${KIT_INV}

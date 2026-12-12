@@ -80,6 +80,7 @@ Scenario.CRATE_DIST = 3
 Scenario.FLEE_MIN_MOVED = 8   -- tiles the player must end up from where it stood
 Scenario.IDLE_MAX_MOVED = 0.5 -- tiles the player may drift while idle
 Scenario.NEED_MIN_DROP = 0.05 -- how much hunger (eat) or thirst (drink) must go down
+Scenario.HOME_SLACK = 1      -- tiles off the start before a run puts the player back
 Scenario.LIST = LIST
 
 -- No name is a prefix of another, so a cut-off name line never reads as a different scenario.
@@ -517,6 +518,18 @@ local function setNeeds(player, needs)
     stats:set(CharacterStat.THIRST, needs.thirst)
 end
 
+-- The game drinks by itself from a water bottle in the inventory once thirst is over 0.1
+-- (IsoGameCharacter auto-drink), and did so before the eat skill could start. While any
+-- AutoDrink hook is attached the game skips that, without touching the person's saved option.
+local function noAutoDrink() end
+local autoDrinkBlocked = false
+local function blockAutoDrink(on)
+    if not (Hook and Hook.AutoDrink) or on == autoDrinkBlocked then return end
+    local ok = pcall(on and Hook.AutoDrink.Add or Hook.AutoDrink.Remove, noAutoDrink)
+    if ok then autoDrinkBlocked = on end
+end
+Scenario.blockAutoDrink = blockAutoDrink
+
 local function bitten(player)
     local ok, n = pcall(function() return player:getBodyDamage():getNumPartsBitten() end)
     return ok and n or 0
@@ -563,6 +576,18 @@ local function setUp(run, player)
     local cleared = TestKit.run(player, 'clear')
     log(string.format('scenario %s: removed %d zombie%s from before; testkit %s', run.def.name, removed,
         removed == 1 and '' or 's', cleared))
+    -- Every run starts where the scenario started: after flee the player stands wherever it ran to,
+    -- which may leave no room for the next run's zombies.
+    local home = current and current.home
+    if home then
+        local dx, dy = player:getX() - home.x, player:getY() - home.y
+        local far = math.sqrt(dx * dx + dy * dy)
+        if far > Scenario.HOME_SLACK then
+            pcall(function() player:teleportTo(home.x, home.y, home.z) end)
+            log(string.format('scenario %s: moved the player back %.1f tiles to where the scenario started',
+                run.def.name, far))
+        end
+    end
     local wild = removeWild(player)
     if wild > 0 then
         log(string.format('scenario %s: removed %d zombie%s it did not spawn within %d tiles', run.def.name, wild,
@@ -586,6 +611,7 @@ local function setUp(run, player)
         log('scenario ' .. run.def.name .. ': added ' .. table.concat(names, ', '))
     end
     if run.def.needs then
+        blockAutoDrink(true)
         setNeeds(player, run.def.needs)
         log(string.format('scenario %s: hunger %.2f, thirst %.2f', run.def.name, run.def.needs.hunger,
             run.def.needs.thirst))
@@ -698,7 +724,11 @@ end
 
 --- Start a scenario (or `all`). ctx: startSkill(name) -> run, stopSkill(), report(line).
 function Scenario.start(name, seq, player, now, ctx, times)
-    if current then Scenario.finish(player, now, ctx, 'replaced by a new scenario') end
+    if current then
+        -- Sent in the gap after the last run: it is over, so it still says N/M PASS.
+        local over = not current.run and current.index >= #current.queue
+        Scenario.finish(player, now, ctx, (not over) and 'replaced by a new scenario' or nil)
+    end
     times = (name ~= 'all' and tonumber(times)) or 1
     local queue = {}
     if name == 'all' then
@@ -707,7 +737,8 @@ function Scenario.start(name, seq, player, now, ctx, times)
         for _ = 1, times do queue[#queue + 1] = BY_NAME[name] end
     end
     current = { name = name, seq = seq, queue = queue, index = 0, passed = 0, ran = 0, skipped = 0,
-        nextAt = now, godWas = nil, times = times }
+        nextAt = now, godWas = nil, times = times,
+        home = { x = player:getX(), y = player:getY(), z = player:getZ() } }
     local okGod, was = pcall(function() return player:isGodMod() end)
     current.godWas = okGod and was == true
     if isClient and isClient() then
@@ -731,6 +762,7 @@ local function endScenario(run, player, ctx, ok, line)
     -- What this one placed goes before the next one sets up.
     removeCrate()
     unhideContainers()
+    blockAutoDrink(false)
 end
 
 --- Clean up and say the summary.
@@ -744,6 +776,7 @@ function Scenario.finish(player, now, ctx, why)
     if not okC then cleared = 'clear failed: ' .. tostring(cleared) end
     removeCrate()
     unhideContainers()
+    blockAutoDrink(false)
     log(string.format('scenario %s: cleaned up: removed %d zombie%s; testkit %s', current.name, removed,
         removed == 1 and '' or 's', cleared))
     setGod(player, current.godWas)
