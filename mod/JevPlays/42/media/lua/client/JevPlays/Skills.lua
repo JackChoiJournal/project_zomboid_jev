@@ -30,6 +30,7 @@ local FLEE_MIN_DIST, FLEE_MAX_DIST = 10, 15
 local FLEE_MAX_TRIES = 4
 local FIGHT_REWALK_DIST = 1.5    -- re-path a melee walk when the zombie has moved this far from its target
 local FIGHT_SWING_MS = 800       -- at most one swing per 0.8 s
+local FIGHT_GROUND_REACH_MARGIN = 0.1 -- swing at a zombie on the ground from this far inside reach
 local FIGHT_AIM_MS = 600         -- aim this long before the first shot
 local FIGHT_SHOT_MS = 1000       -- at most one shot per second
 local FIGHT_BALLISTICS_WAIT_MS = 2000 -- aiming this long with no ballistics controller: give up the gun
@@ -155,6 +156,28 @@ local function canSeeAndReach(player, z)
     return true
 end
 Skills.canSeeAndReach = canSeeAndReach
+
+--- The game's "ignore prone zombie range" in tiles (Core.getIgnoreProneZombieRange), or nil when
+--- the option is off or unreadable.
+local function ignoreProneRange()
+    local ok, r = pcall(function() return getCore():getIgnoreProneZombieRange() end)
+    if ok and type(r) == 'number' and r > 0 then return r end
+    return nil
+end
+
+--- The nearest standing zombie in `near` that makes the game's swing pass over zombies on the
+--- ground: after somebody (zombie.target), within the ignore-prone range, nothing in the way.
+local function standingInIgnoreProneRange(player, near)
+    local range = ignoreProneRange()
+    if not range then return nil end
+    for _, zed in ipairs(near) do
+        if zed.kind == 'standing' and zed.dist <= range then
+            local okT, target = pcall(function() return zed.zombie:getTarget() end)
+            if okT and target ~= nil and canSeeAndReach(player, zed.zombie) then return zed end
+        end
+    end
+    return nil
+end
 
 --- The same checks for a square, before anything stands on it: CanSee is LosUtil.lineClear from
 --- the player's square, refused only when it answers Blocked.
@@ -1157,8 +1180,15 @@ function MELEE.update(run, player, now, nearest)
     if weapon and instanceof(weapon, 'HandWeapon') then
         local ok, r = pcall(function() return weapon:getMaxRange(player) end)
         if ok and r then range = r end
+        -- The game's reach is max range times the range mod (IsoGameCharacter.isMeleeAttackRange).
+        local okMod, mod = pcall(function() return weapon:getRangeMod(player) end)
+        if okMod and type(mod) == 'number' and mod > 0 then range = range * mod end
     end
-    if nearest.dist > range + 0.3 then
+    -- A standing zombie walks into the swing, so a little past reach is fine. A zombie on the
+    -- ground is hit only inside reach, measured to its nearest bone: swings at a crawler from
+    -- 1.3-1.5 tiles missed while the standing zombie closed in (tsk_31).
+    local reach = nearest.down and (range - FIGHT_GROUND_REACH_MARGIN) or (range + 0.3)
+    if nearest.dist > reach then
         walkToward(run, player, nearest, now)   -- out of reach: walk up to it rather than swing at air
         return nil
     end
@@ -1354,6 +1384,21 @@ function fight.update(run, player, now)
         if hidden > 0 then
             log(string.format('fight: passing over %d nearer zombie%s behind a wall, door or window',
                 hidden, hidden == 1 and '' or 's'))
+        end
+    end
+    -- While a standing zombie that is after somebody is this near, the game's swing passes over
+    -- every zombie on the ground (CombatManager.shouldIgnoreProneZombies, the "ignore prone
+    -- zombie range" option): take that one first, or every swing at the crawler hits nothing.
+    if nearest and nearest.down and run.kind then
+        local standing = standingInIgnoreProneRange(player, near)
+        if standing then
+            if run.proneIgnoredFor ~= standing.zombie then
+                run.proneIgnoredFor = standing.zombie
+                log(string.format('fight: a standing zombie %.1f tiles away is inside the game\'s %.1f-tile '
+                    .. 'ignore-prone range: taking it before the one on the ground', standing.dist,
+                    ignoreProneRange()))
+            end
+            nearest = standing
         end
     end
     -- Zombies that can bite come first in `near`: say when one is taken over nearer helpless ones.

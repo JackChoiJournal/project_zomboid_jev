@@ -1294,6 +1294,52 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
+  // tsk_31: swings at a crawler from 1.3-1.5 tiles hit nothing while the standing zombie closed in.
+  it('melee swings at a crawler only inside reach (max range x range mod), walking up first', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT(); function bat:getRangeMod() return 1.0 end
+        INV = { bat }; HELD = bat
+        local crawler = ZOMBIE(101.8, 100.5); crawler.crawling = true   -- 1.3 tiles; bat reaches 1.2
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        local far = { swings = PLAYER.swings, walking = walk ~= nil and walk.__class == 'ISWalkToTimedAction' }
+        PLAYER.x = 100.8                                                  -- now 1.0 tiles away
+        Skills.update(run, PLAYER, 300)
+        return { far = far, swings = PLAYER.swings }
+      `),
+    ).toEqual({ far: { swings: 0, walking: true }, swings: 1 });
+  });
+
+  it("a standing zombie after the player inside the game's ignore-prone range is taken before a nearer crawler", () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        function CORE:getIgnoreProneZombieRange() return 1.5 end
+        local bat = BAT(); INV = { bat }; HELD = bat
+        local crawler = ZOMBIE(101.5, 100.5); crawler.crawling = true   -- 1 tile, crawling
+        local standing = ZOMBIE(100.5, 101.9)                            -- 1.4 tiles, standing
+        function standing:getTarget() return PLAYER end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local tookStanding = PLAYER.faced == standing
+        standing.target = nil
+        function standing:getTarget() return nil end                     -- not after anybody
+        Skills.update(run, PLAYER, 1000)
+        local logged
+        for _, l in ipairs(FIGHT_LOG()) do if l:find('ignore%-prone') then logged = l end end
+        return { tookStanding = tookStanding, thenCrawler = PLAYER.faced == crawler, logged = logged }
+      `),
+    ).toEqual({
+      tookStanding: true,
+      thenCrawler: true,
+      logged: "a standing zombie 1.4 tiles away is inside the game's 1.5-tile ignore-prone range: taking it before the one on the ground",
+    });
+  });
+
   it('a standing zombie nearer than a crawler is taken first', () => {
     expect(
       runLua(`
