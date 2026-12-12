@@ -35,6 +35,17 @@ local FIGHT_MAX_EQUIPS = 2       -- times in a row to take the gun out again bef
 -- aimAtFloor needs targetDistance < 0.6), measured its own way: stomp from 0.5 so a 0.6 here is not
 -- a shove at the air (tsk_15: stomps at "0.6 tiles" did nothing).
 local FIGHT_STOMP_REACH = 0.5
+-- The game measures that 0.6 to the nearest of the body's bones (CombatManager
+-- .getNearestTargetPosAndDot: head, pelvis, dress bones), not to the zombie's own point, so from
+-- 0.5 off its point a stomp often comes out as a shove at the air (tsk_16: 1 hit in 22 stomps).
+-- After each stomp the game's verdict is read (IsoGameCharacter.isAimAtFloor); on a shove the
+-- next spot is tried: nearer its point, then by either end of the body (along its facing).
+local STOMP_SPOTS = {
+    { along = 0, reach = FIGHT_STOMP_REACH, name = 'its point' },
+    { along = 0, reach = 0.25, name = 'nearer its point' },
+    { along = 0.5, reach = 0.25, name = 'one end of the body' },
+    { along = -0.5, reach = 0.25, name = 'the other end of the body' },
+}
 local FIGHT_MAX_RELOADS = 4      -- rack/reload attempts in a row without a shot before giving up the gun
 local FIGHT_RELOAD_RETRY_MS = 600 -- the same rack/reload asked again only after this long
 local FIGHT_SETTLE_MAX_MS = 1500 -- wait at most this long for the aim to settle before a shot
@@ -124,6 +135,17 @@ local function canSeeAndReach(player, z)
     return true
 end
 Skills.canSeeAndReach = canSeeAndReach
+
+--- The same checks for a square, before anything stands on it: CanSee is LosUtil.lineClear from
+--- the player's square, refused only when it answers Blocked.
+function Skills.canSeeAndReachSquare(player, x, y, z)
+    local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
+    local okSee, seen = pcall(function() return LosUtil.lineClear(getCell(), px, py, pz, x, y, z, false) end)
+    if okSee and seen ~= nil and tostring(seen) == 'Blocked' then return false end
+    local okWay, blocked = pcall(function() return LosUtil.lineClearCollide(x, y, z, px, py, pz, false) end)
+    if okWay and blocked == true then return false end
+    return true
+end
 
 local function distTo(player, sq)
     local dx, dy = sq:getX() + 0.5 - player:getX(), sq:getY() + 0.5 - player:getY()
@@ -763,9 +785,10 @@ local FIGHT_REWALK_EXACT = 0.3   -- re-path a walk to an exact point when the zo
 --- Walk toward the zombie with the game's own walk action: to its square, or with `exact` to
 -- the point it lies on (needed to get within a stomp's reach). A walk still going on is kept
 -- unless the zombie has moved from where it was headed; then it is re-pathed.
-local function walkToward(run, player, nearest, now, exact)
+local function walkToward(run, player, nearest, now, exact, point)
     local z = nearest.zombie
     local zx, zy = z:getX(), z:getY()
+    if point then zx, zy = point.x, point.y end
     exact = exact and canWalkToPoint()
     if queued(run.walk) and run.walkTo then
         local dx, dy = zx - run.walkTo.x, zy - run.walkTo.y
@@ -850,14 +873,40 @@ end
 --- Crawling and helpless zombies are hit with the best melee weapon carried, or stomped when
 --- there is none: never shot (tsk_13). The gun goes back in hand for the next standing zombie.
 
+--- Where to stand for the stomp spot `spot`: the zombie's point, or along its facing from it.
+--- Returns { x, y }, or nil when the spot needs a facing the game does not give.
+local function stompPoint(z, spot)
+    if spot.along == 0 then return { x = z:getX(), y = z:getY() } end
+    local ok, fx, fy = pcall(function()
+        local f = z:getForwardDirection()
+        return f:getX(), f:getY()
+    end)
+    if not ok or not fx then return nil end
+    local len = math.sqrt(fx * fx + fy * fy)
+    if len < 0.01 then return nil end
+    return { x = z:getX() + fx / len * spot.along, y = z:getY() + fy / len * spot.along }
+end
+
+local function nextStompSpot(run, z)
+    for _ = 1, #STOMP_SPOTS do
+        run.stompSpot = run.stompSpot >= #STOMP_SPOTS and 1 or run.stompSpot + 1
+        if stompPoint(z, STOMP_SPOTS[run.stompSpot]) then return end
+    end
+end
+
 local function stomp(run, player, now, nearest)
     local z = nearest.zombie
-    local zsq = math.floor(z:getX()) .. ',' .. math.floor(z:getY())
+    if run.stompTarget ~= z then run.stompTarget, run.stompSpot = z, 1 end
+    local spot = STOMP_SPOTS[run.stompSpot]
+    local point = stompPoint(z, spot) or { x = z:getX(), y = z:getY() }
+    local dx, dy = point.x - player:getX(), point.y - player:getY()
+    local away = math.sqrt(dx * dx + dy * dy)
+    local zsq = math.floor(point.x) .. ',' .. math.floor(point.y)
     local psq = math.floor(player:getX()) .. ',' .. math.floor(player:getY())
-    -- The foot reaches under 0.6 tiles: walk to the point the zombie lies on. Without a walk to a
-    -- point, a walk to its square is all there is, and on its square that walk goes nowhere.
-    if nearest.dist > FIGHT_STOMP_REACH and (canWalkToPoint() or zsq ~= psq) then
-        walkToward(run, player, nearest, now, true)
+    -- The foot reaches under 0.6 tiles: walk to the spot. Without a walk to a point, a walk to its
+    -- square is all there is, and on its square that walk goes nowhere.
+    if away > spot.reach and (canWalkToPoint() or zsq ~= psq) then
+        walkToward(run, player, nearest, now, true, point)
         return nil
     end
     stopWalking(run, player)
@@ -878,6 +927,16 @@ local function stomp(run, player, now, nearest)
     if not ok and not run.stompErrorLogged then
         run.stompErrorLogged = true
         log('fight: stomp failed: ' .. tostring(err))
+    end
+    -- pressedAttack copies the game's choice into the player at once: aimed at the floor is a
+    -- stomp; not is a shove that passes over a zombie on the ground.
+    local okFloor, floor = pcall(function() return player:isAimAtFloor() end)
+    if ok and okFloor and floor == false then
+        run.stompShoves = (run.stompShoves or 0) + 1
+        local from = spot.name
+        nextStompSpot(run, z)
+        log(string.format('fight: stomp %d came out as a shove from %s, %.2f tiles off it; next from %s',
+            run.stomps, from, away, STOMP_SPOTS[run.stompSpot].name))
     end
     return nil
 end

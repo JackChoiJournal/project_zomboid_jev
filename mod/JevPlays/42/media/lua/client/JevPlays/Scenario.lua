@@ -199,19 +199,19 @@ end
 local function squareOk(player, x, y, z)
     local sq = getCell():getGridSquare(x, y, z)
     if not sq or not sq:isFree(false) or sq:isWaterSquare() then return nil end
-    local okWay, blocked = pcall(function()
-        return LosUtil.lineClearCollide(x, y, z, math.floor(player:getX()), math.floor(player:getY()), z, false)
-    end)
-    if okWay and blocked == true then return nil end
+    -- The checks fight makes before it takes a zombie on (Skills.canSeeAndReach): a spot fight
+    -- passes over as "behind a wall, door or window" is no test of fight (tsk_16).
+    if not Skills.canSeeAndReachSquare(player, x, y, z) then return nil end
     return sq
 end
 
---- Squares for the scenario's zombies: the first direction (the way the player faces first, then
---- round the compass) where every square is free and in a clear line from the player.
+--- Squares for the scenario's zombies, one set per direction that has them all free and in a
+--- clear line from the player: the way the player faces first, then round the compass.
 local function placeZombies(player, specs)
     local fwd = player:getForwardDirection()
     local base = math.atan2(fwd:getY(), fwd:getX())
     local px, py, pz = player:getX(), player:getY(), math.floor(player:getZ())
+    local sets = {}
     for step = 0, 7 do
         local angle = base + step * math.pi / 4
         local spots = {}
@@ -222,9 +222,9 @@ local function placeZombies(player, specs)
             if not squareOk(player, x, y, pz) then spots = nil; break end
             spots[#spots + 1] = { x = x, y = y, z = pz }
         end
-        if spots then return spots end
+        if spots then sets[#sets + 1] = spots end
     end
-    return nil
+    return sets
 end
 
 --- A closed door with a free square behind it, within 5 tiles: { door, x, y, z } or nil.
@@ -315,7 +315,7 @@ local function setUp(run, player)
     log('scenario ' .. run.def.name .. ': testkit ' .. kit)
     if string.find(kit, ' failed: ', 1, true) then return 'testkit ' .. kit end
 
-    local spots, specs
+    local spots, specs, zombies
     if run.def.door then
         local found = findDoor(player)
         if not found then return nil, 'no door with a free square behind it within 5 tiles' end
@@ -323,15 +323,30 @@ local function setUp(run, player)
         if found.door:isOpen() then return nil, 'could not close the door' end
         spots = { found }
         specs = { { role = 'standing', kind = 'standing' } }
+        zombies = { spawn(found, 'standing', 'standing') }
     else
         specs = run.def.zombies
-        spots = placeZombies(player, specs)
-        if not spots then return 'no free squares in a clear line from the player for the zombies' end
+        local sets = placeZombies(player, specs)
+        if #sets == 0 then return 'no free squares in a clear line from the player for the zombies' end
+        -- Spawned zombies are checked the way fight checks them; a set fight would pass over is
+        -- taken away and the next direction tried.
+        for _, set in ipairs(sets) do
+            local spawned, hidden = {}, nil
+            for i, spec in ipairs(specs) do
+                local z = spawn(set[i], spec.kind, spec.role)
+                spawned[#spawned + 1] = z
+                if not hidden and not Skills.canSeeAndReach(player, z) then hidden = set[i] end
+            end
+            if not hidden then spots, zombies = set, spawned; break end
+            log(string.format('scenario %s: fight cannot see or reach a zombie spawned at %d,%d; trying another way',
+                run.def.name, hidden.x, hidden.y))
+            removeMarked()
+        end
+        if not spots then return 'no squares where fight can see and reach every zombie' end
     end
     run.zombies = {}
     for i, spec in ipairs(specs) do
-        local z = spawn(spots[i], spec.kind, spec.role)
-        run.zombies[#run.zombies + 1] = { zombie = z, role = spec.role }
+        run.zombies[#run.zombies + 1] = { zombie = zombies[i], role = spec.role }
         log(string.format('scenario %s: spawned a %s zombie (%s) at %d,%d', run.def.name, spec.kind, spec.role,
             spots[i].x, spots[i].y))
     end

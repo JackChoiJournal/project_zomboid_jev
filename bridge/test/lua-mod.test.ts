@@ -1260,6 +1260,57 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
+  it('a stomp the game turns into a shove (not aimed at the floor) moves to the next spot', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
+          return { __class = 'ISPathFindAction', x = x, y = y } end }
+        local z = ZOMBIE(103.5, 100.5); z.down = true
+        function z:getForwardDirection() return { getX = function() return 0 end, getY = function() return 2 end } end
+        HELD = GUN({ chambered = true, ammo = 2 })
+        AIM_FLOOR = false
+        function PLAYER:isAimAtFloor() return AIM_FLOOR end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        PLAYER.x = 103.1                                                  -- 0.4 tiles off its point
+        FINISH_QUEUE()
+        Skills.update(run, PLAYER, 200)                                   -- stomp 1: a shove
+        Skills.update(run, PLAYER, 1100)
+        local nearer = QUEUE()[1]
+        PLAYER.x = 103.4                                                  -- 0.1 tiles off its point
+        FINISH_QUEUE()
+        Skills.update(run, PLAYER, 1200)                                  -- stomp 2: a shove
+        Skills.update(run, PLAYER, 2100)
+        local endOf = QUEUE()[1]
+        PLAYER.x, PLAYER.y = 103.5, 100.9                                 -- 0.1 tiles off one end
+        FINISH_QUEUE()
+        AIM_FLOOR = true
+        Skills.update(run, PLAYER, 2200)                                  -- stomp 3: a stomp
+        Skills.update(run, PLAYER, 3100)                                  -- stomp 4: same spot
+        local log = {}
+        for _, l in ipairs(FIGHT_LOG()) do if string.find(l, 'stomp', 1, true) then log[#log + 1] = l end end
+        return { nearer = { nearer.x, nearer.y }, endOf = { endOf.x, endOf.y }, stomps = run.stomps,
+          shoves = run.stompShoves, spot = run.stompSpot, log = log }
+      `),
+    ).toEqual({
+      nearer: [103.5, 100.5],
+      endOf: [103.5, 101],
+      stomps: 4,
+      shoves: 2,
+      spot: 3,
+      log: [
+        'stomping a zombie on the ground 0.4 tiles away',
+        'stomp 1 came out as a shove from its point, 0.40 tiles off it; next from nearer its point',
+        'stomping a zombie on the ground 0.1 tiles away',
+        'stomp 2 came out as a shove from nearer its point, 0.10 tiles off it; next from one end of the body',
+        'stomping a zombie on the ground 0.4 tiles away',
+        'stomping a zombie on the ground 0.4 tiles away',
+      ],
+    });
+  });
+
   it('a melee swing that leaves the player aiming does not keep the next walk from going', () => {
     expect(
       runLua(`
@@ -1890,6 +1941,63 @@ describe('Scenario.lua (test only)', () => {
     const state = JSON.parse(out.state) as { seq: number; lines: string[] };
     expect(state.seq).toBe(7);
     expect(state.lines[0]).toMatch(/^scenario emptygun: PASS/);
+  });
+
+  // tsk_16: gun and melee-walk spawned their zombie where fight passed it over as "behind a wall".
+  const runEmptygunWith = (world: string) =>
+    runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      HELD = nil
+      ${LOOP_FOR_KIT}
+      STEP(1000)
+      ${world}
+      getFileReader = (function(orig)
+        return function(name, create)
+          if name == 'JevPlays/scenario.txt' then
+            if not SCENARIO then return nil end
+            local lines, i = {}, 0
+            for line in string.gmatch(SCENARIO, '[^\\n]+') do lines[#lines + 1] = line end
+            return { readLine = function() i = i + 1; return lines[i] end, close = function() end }
+          end
+          return orig(name, create)
+        end
+      end)(getFileReader)
+      SCENARIO = 'seq=7\\nname=emptygun\\n'
+      STEP(250)
+      local left = {}
+      for _, z in ipairs(ZOMBIES) do left[#left + 1] = { math.floor(z.x), math.floor(z.y) } end
+      local tries = {}
+      for _, l in ipairs(LOG) do if string.find(l, 'trying another way', 1, true) then tries[#tries + 1] = l end end
+      return { spawned = SPAWNED, during = left, tries = tries }
+    `) as { spawned: { x: number; y: number }[]; during: number[][]; tries: string[] };
+
+  it('does not spawn a scenario zombie on a square the player cannot see (LosUtil.lineClear: Blocked)', () => {
+    const out = runEmptygunWith(`
+      local BLOCKED = setmetatable({}, { __tostring = function() return 'Blocked' end })
+      local CLEAR = setmetatable({}, { __tostring = function() return 'Clear' end })
+      LosUtil.lineClear = function(_, px, py, pz, x, y) if x == 105 and y == 100 then return BLOCKED end return CLEAR end
+    `);
+    // East (105,100) is behind a wall; the next way round, 45 degrees on, is 104,104.
+    expect(out.spawned).toEqual([expect.objectContaining({ x: 104, y: 104 })]);
+    expect(out.tries).toEqual({});           // an empty Lua table
+  });
+
+  it('takes a spawned zombie away and tries another way when fight could not see or reach it', () => {
+    const out = runEmptygunWith(`
+      addZombiesInOutfit = (function(orig)
+        return function(x, y, ...)
+          local list = orig(x, y, ...)
+          if x == 105 and y == 100 then list:get(0).hidden = true end
+          return list
+        end
+      end)(addZombiesInOutfit)
+    `);
+    expect(out.spawned.map((s) => [s.x, s.y])).toEqual([[105, 100], [104, 104]]);
+    expect(out.during).toEqual([[104, 104]]);
+    expect(out.tries).toEqual([
+      '[JevPlays] scenario emptygun: fight cannot see or reach a zombie spawned at 105,100; trying another way',
+    ]);
   });
 
   it('crawler: spawns a crawler and a standing zombie, records hits from OnWeaponHitCharacter in order', () => {
