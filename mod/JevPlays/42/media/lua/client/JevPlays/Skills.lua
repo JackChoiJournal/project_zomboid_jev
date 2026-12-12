@@ -31,8 +31,15 @@ local FIGHT_SHOT_MS = 1000       -- at most one shot per second
 local FIGHT_BALLISTICS_WAIT_MS = 2000 -- aiming this long with no ballistics controller: give up the gun
 local FIGHT_AFTER_SHOT_MS = 100  -- after a shot, wait this long before racking or reloading
 local FIGHT_MAX_EQUIPS = 2       -- times in a row to take the gun out again before giving it up
-local FIGHT_STOMP_REACH = 0.6   -- the game stomps a zombie on the ground nearer than this (calculateAttackVars)
+-- The game stomps a zombie on the ground only nearer than 0.6 tiles (CombatManager.calculateAttackVars:
+-- aimAtFloor needs targetDistance < 0.6), measured its own way: stomp from 0.5 so a 0.6 here is not
+-- a shove at the air (tsk_15: stomps at "0.6 tiles" did nothing).
+local FIGHT_STOMP_REACH = 0.5
 local FIGHT_MAX_RELOADS = 4      -- rack/reload attempts in a row without a shot before giving up the gun
+local FIGHT_RELOAD_RETRY_MS = 600 -- the same rack/reload asked again only after this long
+local FIGHT_SETTLE_MAX_MS = 1500 -- wait at most this long for the aim to settle before a shot
+local FIGHT_AIM_MISS = 0.25      -- the gun must point within this many tiles of the zombie to shoot
+local FIGHT_WALK_LOG_MS = 2000   -- a walk re-asked toward the same spot is logged again only after this
 local LOOT_MAX_CANDIDATES = 5
 
 -- Containers loot could not reach this session, so it does not walk at them again.
@@ -360,6 +367,64 @@ local function aimText(deg)
     return string.format('facing off by %d deg', math.floor(deg + 0.5))
 end
 
+--- Degrees between where the gun points and the zombie, or nil. The shot leaves the gun model's
+--- muzzle (BallisticsController.calculateMuzzlePosition), which follows the animated body and
+--- its upper-body twist (IsoGameCharacter.getLookAngleRadians), not the forward direction that
+--- faceThisObject sets at once: the body turns over a few ticks. tsk_15: shots fired the tick
+--- the player was turned all missed.
+local function gunAimError(player, zombie)
+    local ok, deg = pcall(function()
+        local look = player:getLookAngleRadians()
+        if type(look) ~= 'number' then return nil end
+        local want = math.atan2(zombie:getY() - player:getY(), zombie:getX() - player:getX())
+        local a = want - look
+        while a > math.pi do a = a - 2 * math.pi end
+        while a < -math.pi do a = a + 2 * math.pi end
+        return math.abs(a) * 180 / math.pi
+    end)
+    if ok and type(deg) == 'number' then return deg end
+    return nil
+end
+Skills.gunAimError = gunAimError
+
+--- The player's aiming delay: it starts at the gun's aiming time when aiming starts, goes back up
+--- after each shot, and counts down while the player holds aim. Each point of it is a point off
+--- the hit chance (CombatManager.calculateHitChanceData, getAimDelayPenalty). nil if unreadable.
+local function aimingDelay(player)
+    local ok, d = pcall(function() return player:getAimingDelay() end)
+    if ok and type(d) == 'number' then return d end
+    return nil
+end
+
+--- Why the aim is not settled for a shot at `nearest`, or nil when it is: the gun points within
+--- FIGHT_AIM_MISS tiles of the zombie and the aiming delay has run out. What the game does not
+--- say is passed.
+local function aimNotSettled(player, nearest)
+    local deg = gunAimError(player, nearest.zombie)
+    if deg then
+        local miss = nearest.dist * math.sin(math.min(deg, 90) * math.pi / 180)
+        if miss > FIGHT_AIM_MISS then
+            return string.format('the gun points %.2f tiles beside the zombie (%d deg)', miss, math.floor(deg + 0.5))
+        end
+    end
+    local delay = aimingDelay(player)
+    if delay and delay > 0 then return string.format('aiming delay %.1f', delay) end
+    return nil
+end
+
+--- ', gun off by N deg, aiming delay D, vertical aim V deg' for what the game says; '' for none.
+local function gunAimText(player, zombie)
+    local parts = {}
+    local deg = gunAimError(player, zombie)
+    if deg then parts[#parts + 1] = string.format('gun off by %d deg', math.floor(deg + 0.5)) end
+    local delay = aimingDelay(player)
+    if delay then parts[#parts + 1] = string.format('aiming delay %.1f', delay) end
+    local ok, v = pcall(function() return player:getCurrentVerticalAimAngle() end)
+    if ok and type(v) == 'number' then parts[#parts + 1] = string.format('vertical aim %d deg', math.floor(v + 0.5)) end
+    if #parts == 0 then return '' end
+    return ', ' .. table.concat(parts, ', ')
+end
+
 local GROUND = {}   -- attacks on a zombie on the ground; filled in below
 local WEAPONS = {}
 
@@ -535,11 +600,26 @@ function FIRE.update(run, player, now, nearest)
     if run.lastShotMs and now - run.lastShotMs < FIGHT_AFTER_SHOT_MS then return nil end
     local state = safeGunState(player, gun)
     if state == 'rack' or state == 'reload' then
+        -- tsk_15: a rack asked for while the shot animation still played was gone the next tick,
+        -- four times in four ticks, and the gun (8 rounds, likely jammed) was given up. Lower the
+        -- gun, wait for the shot to end, and ask for the same thing again only after
+        -- FIGHT_RELOAD_RETRY_MS, so four tries take seconds, not ticks.
+        stopAiming(run, player)
+        local stillAiming = false
+        pcall(function() stillAiming = player:isAiming() == true end)
+        if stillAiming then
+            run.lowerSince = run.lowerSince or now
+            if now - run.lowerSince < FIGHT_RELOAD_RETRY_MS then return nil end
+        end
+        run.lowerSince = nil
+        if run.lastGunFix and run.lastGunFix.state == state and now - run.lastGunFix.ms < FIGHT_RELOAD_RETRY_MS then
+            return nil
+        end
         if run.reloads >= FIGHT_MAX_RELOADS then
             return 'next', 'the gun still cannot fire after reloading'
         end
         run.reloads = run.reloads + 1
-        stopAiming(run, player)
+        run.lastGunFix = { state = state, ms = now }
         if state == 'rack' then
             log('fight: racking ' .. gun:getDisplayName())
             ISTimedActionQueue.add(ISRackFirearm:new(player, gun))
@@ -568,6 +648,10 @@ function FIRE.update(run, player, now, nearest)
         return nil
     end
     run.holdingFire = nil
+    -- The gun's pitch is set from the mouse reticle when the person aims (IsoPlayer.setAngleFromAim:
+    -- setTargetVerticalAimAngle); fight never moves the mouse, so the pitch was whatever the mouse
+    -- last gave. A standing zombie is at the gun's height: aim level.
+    pcall(function() player:setTargetVerticalAimAngle(0) end)
     local range = Skills.FIGHT_RANGE
     local ok, r = pcall(function() return gun:getMaxRange(player) end)
     if ok and r then range = r end
@@ -597,8 +681,23 @@ function FIRE.update(run, player, now, nearest)
         return nil
     end
     run.waitingFor = nil
+    -- A person holds aim until the reticle closes: wait for the gun to point at the zombie and the
+    -- aiming delay to run out, FIGHT_SETTLE_MAX_MS at most, then shoot anyway.
+    local unsettled = aimNotSettled(player, nearest)
+    if unsettled then
+        run.settleSince = run.settleSince or now
+        if now - run.settleSince < FIGHT_SETTLE_MAX_MS then
+            if not run.settleLogged then
+                run.settleLogged = true
+                log('fight: holding aim: ' .. unsettled)
+            end
+            return nil
+        end
+        log(string.format('fight: shooting after %.1f s of aim: %s', (now - run.settleSince) / 1000, unsettled))
+    end
+    run.settleSince, run.settleLogged = nil, nil
     run.lastShotMs = now
-    run.reloads = 0
+    run.reloads, run.lastGunFix = 0, nil
     -- A try still unanswered is reported before the next one starts.
     checkPendingShot(run, player, now, true)
     player:faceThisObject(nearest.zombie)
@@ -611,9 +710,9 @@ function FIRE.update(run, player, now, nearest)
             .. 'the game shoves it instead of shooting', run.tries, nearest.dist, gun:getDisplayName(), minRange))
     else
         run.pendingShot = { at = now, try = run.tries, shotsBefore = run.shots }
-        log(string.format('fight: try %d: firing %s at a zombie %.1f tiles away, %s, %s rounds',
+        log(string.format('fight: try %d: firing %s at a zombie %.1f tiles away, %s, %s rounds%s',
             run.tries, gun:getDisplayName(), nearest.dist, aimText(aimError(player, nearest.zombie)),
-            roundsText(rounds(gun))))
+            roundsText(rounds(gun)), gunAimText(player, nearest.zombie)))
     end
     pcall(function() player:setDoShove(false) end)   -- a stomp's shove flag must not turn this into a shove
     attemptAttack(run, player)
@@ -654,22 +753,47 @@ function MELEE.begin(run, player, item)
     if player:getPrimaryHandItem() ~= item then equip(run, player, item) end
 end
 
---- Walk toward the zombie with the game's own walk action. A walk still going on is kept unless
--- the zombie has moved FIGHT_REWALK_DIST from where it was headed; then it is re-pathed.
-local function walkToward(run, player, nearest)
+--- Can the player walk to an exact point, not just a square (ISPathFindAction.pathToLocationF)?
+local function canWalkToPoint()
+    return ISPathFindAction ~= nil and ISPathFindAction.pathToLocationF ~= nil
+end
+
+local FIGHT_REWALK_EXACT = 0.3   -- re-path a walk to an exact point when the zombie moved this far
+
+--- Walk toward the zombie with the game's own walk action: to its square, or with `exact` to
+-- the point it lies on (needed to get within a stomp's reach). A walk still going on is kept
+-- unless the zombie has moved from where it was headed; then it is re-pathed.
+local function walkToward(run, player, nearest, now, exact)
     local z = nearest.zombie
     local zx, zy = z:getX(), z:getY()
+    exact = exact and canWalkToPoint()
     if queued(run.walk) and run.walkTo then
         local dx, dy = zx - run.walkTo.x, zy - run.walkTo.y
-        if dx * dx + dy * dy < FIGHT_REWALK_DIST * FIGHT_REWALK_DIST then return end
+        local keep = exact and FIGHT_REWALK_EXACT or FIGHT_REWALK_DIST
+        if dx * dx + dy * dy < keep * keep then return end
         ISTimedActionQueue.clear(player)
     end
     local sq = getCell():getGridSquare(math.floor(zx), math.floor(zy), math.floor(z:getZ()))
     if not sq then return end
-    run.walk = ISWalkToTimedAction:new(player, sq)
+    -- A walk is a timed action with stopOnAim (ISBaseTimedAction): the game drops it at once while
+    -- the player aims. A stomp or swing leaves the player aiming, so every walk after the first
+    -- stomp was dropped the moment it was asked for and the player stood still (tsk_15).
+    stopAiming(run, player)
+    if exact then
+        run.walk = ISPathFindAction:pathToLocationF(player, zx, zy, z:getZ())
+    else
+        run.walk = ISWalkToTimedAction:new(player, sq)
+    end
     run.walkTo = { x = zx, y = zy }
     ISTimedActionQueue.add(run.walk)
-    log(string.format('fight: walking up to a zombie %.1f tiles away', nearest.dist))
+    -- While the swing or stomp animation still plays the game keeps dropping it: it is asked
+    -- again every tick, and logged again only for a new spot or after FIGHT_WALK_LOG_MS.
+    local last = run.walkLog
+    local key = math.floor(zx) .. ',' .. math.floor(zy)
+    if not last or last.key ~= key or now - last.ms >= FIGHT_WALK_LOG_MS then
+        run.walkLog = { key = key, ms = now }
+        log(string.format('fight: walking up to a zombie %.1f tiles away', nearest.dist))
+    end
 end
 
 local function stopWalking(run, player)
@@ -687,7 +811,7 @@ function MELEE.update(run, player, now, nearest)
         if ok and r then range = r end
     end
     if nearest.dist > range + 0.3 then
-        walkToward(run, player, nearest)   -- out of reach: walk up to it rather than swing at air
+        walkToward(run, player, nearest, now)   -- out of reach: walk up to it rather than swing at air
         return nil
     end
     stopWalking(run, player)
@@ -730,8 +854,10 @@ local function stomp(run, player, now, nearest)
     local z = nearest.zombie
     local zsq = math.floor(z:getX()) .. ',' .. math.floor(z:getY())
     local psq = math.floor(player:getX()) .. ',' .. math.floor(player:getY())
-    if nearest.dist > FIGHT_STOMP_REACH and zsq ~= psq then
-        walkToward(run, player, nearest)   -- the foot reaches 0.6 tiles: walk onto its square
+    -- The foot reaches under 0.6 tiles: walk to the point the zombie lies on. Without a walk to a
+    -- point, a walk to its square is all there is, and on its square that walk goes nowhere.
+    if nearest.dist > FIGHT_STOMP_REACH and (canWalkToPoint() or zsq ~= psq) then
+        walkToward(run, player, nearest, now, true)
         return nil
     end
     stopWalking(run, player)

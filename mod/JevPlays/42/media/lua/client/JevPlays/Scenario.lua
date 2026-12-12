@@ -133,6 +133,9 @@ local EXPECT = {
     crawler = function(o)
         if not o.hits or #o.hits == 0 then return 'hit nothing' end
         if o.hits[1] ~= 'crawler' then return 'hit the ' .. o.hits[1] .. ' zombie before the nearer crawler' end
+        -- tsk_15: this passed with the crawler still alive; fight finishes off what is on the ground.
+        if o.status ~= 'done' then return 'expected done' end
+        if count(o.alive) > 0 then return 'done while a zombie is still alive' end
     end,
     stomp = function(o)
         if (o.stomps or 0) == 0 then return 'never stomped' end
@@ -341,9 +344,16 @@ local function observe(run, fightRun, now)
     obs.kind = fightRun.kind
     obs.shots, obs.shotHits, obs.stomps = fightRun.shots or 0, fightRun.shotHits or 0, fightRun.stomps or 0
     obs.alive = {}
+    -- A zombie that died is taken out of the cell's zombie list (it becomes a corpse): one no longer
+    -- in it counts as dead whatever its old object says.
+    local listed = {}
+    local haveList = pcall(function()
+        local zombies = getCell():getZombieList()
+        for i = 0, zombies:size() - 1 do listed[zombies:get(i)] = true end
+    end)
     for _, z in ipairs(run.zombies or {}) do
-        local dead = false
-        pcall(function() dead = z.zombie:isDead() or z.zombie:getHealth() <= 0 end)
+        local dead = haveList and not listed[z.zombie]
+        pcall(function() dead = dead or z.zombie:isDead() or z.zombie:getHealth() <= 0 end)
         if not dead then obs.alive[z.role] = true end
     end
     return obs

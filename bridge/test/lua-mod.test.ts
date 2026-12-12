@@ -1226,6 +1226,165 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
+  it('stomp walks to the point the zombie lies on, and stops aiming first so the game does not drop the walk', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
+          return { __class = 'ISPathFindAction', x = x, y = y, aimingWhenAsked = p:isAiming() } end }
+        local z = ZOMBIE(103.5, 100.5); z.down = true                    -- 3 tiles, knocked down
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local first = QUEUE()[1]
+        PLAYER.x = 102.95                                                 -- 0.55 tiles: not yet in reach
+        FINISH_QUEUE()
+        Skills.update(run, PLAYER, 200)
+        local at055 = { stomps = STOMPS, walk = QUEUE()[1] and QUEUE()[1].__class }
+        PLAYER.x = 103.1                                                  -- 0.4 tiles
+        Skills.update(run, PLAYER, 300)
+        local stomped = { stomps = STOMPS, aiming = PLAYER:isAiming() }
+        z.x = 104.5                                                       -- pushed off: 1.4 tiles
+        Skills.update(run, PLAYER, 500)
+        local again = QUEUE()[1]
+        return { first = { first.__class, first.x, first.y }, at055 = at055, stomped = stomped,
+          again = { again.__class, again.x, again.aimingWhenAsked }, shots = SHOTS }
+      `),
+    ).toEqual({
+      first: ['ISPathFindAction', 103.5, 100.5],
+      at055: { stomps: 0, walk: 'ISPathFindAction' },
+      stomped: { stomps: 1, aiming: true },
+      again: ['ISPathFindAction', 104.5, false],
+      shots: 0,
+    });
+  });
+
+  it('a melee swing that leaves the player aiming does not keep the next walk from going', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles: in reach
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local swung = { swings = PLAYER.swings, aiming = PLAYER:isAiming() }
+        z.x = 104.5                                                       -- it steps back: 4 tiles
+        Skills.update(run, PLAYER, 300)
+        local walk = QUEUE()[1]
+        return { swung = swung, walk = walk and walk.__class, aiming = PLAYER:isAiming() }
+      `),
+    ).toEqual({ swung: { swings: 1, aiming: true }, walk: 'ISWalkToTimedAction', aiming: false });
+  });
+
+  it('a rack the game drops at once is asked again only after 0.6 s; the gun is given up after 4', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = false, ammo = 3, jammed = true })  -- jammed: racking never helps
+        ISReloadWeaponAction.canRack = function(g) return true end
+        HELD = gun
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local racks = {}
+        local function racked(now)
+          Skills.update(run, PLAYER, now)
+          local n = #QUEUE()
+          FINISH_QUEUE()                                                  -- the game drops it
+          racks[#racks + 1] = n
+        end
+        for _, now in ipairs({ 100, 116, 133, 700, 716, 1300, 1900, 2500 }) do racked(now) end
+        return { racks = racks, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      racks: [1, 0, 0, 1, 0, 1, 1, 0],
+      status: 'failed',
+      reason: 'no usable weapon (firearm: the gun still cannot fire after reloading; melee: no melee weapon)',
+    });
+  });
+
+  it('a rack waits for the shot animation to end before it is asked', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 3 })
+        HELD = gun
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)                                   -- shot 1
+        SWINGING = true                                                   -- the shot animation still plays
+        Skills.update(run, PLAYER, 800)
+        local during = #QUEUE()
+        SWINGING = false
+        Skills.update(run, PLAYER, 850)
+        return { shots = SHOTS, during = during, after = QUEUE()[1] and QUEUE()[1].__class }
+      `),
+    ).toEqual({ shots: 1, during: 0, after: 'ISRackFirearm' });
+  });
+
+  it('fight holds aim until the gun points at the zombie and the aiming delay runs out, levels the aim', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        LOOK, DELAY, VERT = 0.5, 0, nil                                   -- the body still turning: 29 deg off
+        function PLAYER:getLookAngleRadians() return LOOK end
+        function PLAYER:getAimingDelay() return DELAY end
+        function PLAYER:getCurrentVerticalAimAngle() return VERT or 12 end
+        function PLAYER:setTargetVerticalAimAngle(v) VERT = v end
+        ZOMBIE(105.5, 100.5)                                              -- 5 tiles east
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        local turning = SHOTS
+        LOOK, DELAY = 0, 5
+        Skills.update(run, PLAYER, 900)
+        local delayed = SHOTS
+        DELAY = 0
+        Skills.update(run, PLAYER, 1000)
+        return { turning = turning, delayed = delayed, shots = SHOTS, vert = VERT, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      turning: 0,
+      delayed: 0,
+      shots: 1,
+      vert: 0,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 5.0 tiles away',
+        'holding aim: the gun points 2.40 tiles beside the zombie (29 deg)',
+        'try 1: firing Shotgun at a zombie 5.0 tiles away, facing off by 0 deg, 3 rounds, gun off by 0 deg, aiming delay 0.0, vertical aim 0 deg',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('fight shoots anyway after 1.5 s when the aim never settles', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        function PLAYER:getLookAngleRadians() return 0.5 end
+        ZOMBIE(105.5, 100.5)
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 2200)
+        local early = SHOTS
+        Skills.update(run, PLAYER, 2300)
+        local log = FIGHT_LOG()
+        return { early = early, shots = SHOTS, line = log[5] }
+      `),
+    ).toEqual({
+      early: 0, shots: 1,
+      line: 'shooting after 1.5 s of aim: the gun points 2.40 tiles beside the zombie (29 deg)',
+    });
+  });
+
   it('after a melee weapon was taken out for a zombie on the ground, the gun comes back for a standing one', () => {
     expect(
       runLua(`
@@ -1666,6 +1825,10 @@ describe('Scenario.lua (test only)', () => {
     expect(judge('crawler', `{ ${done}, hits = { 'standing', 'crawler' } }`).line).toMatch(
       /^FAIL \(hit the standing zombie before the nearer crawler;/,
     );
+    // tsk_15: crawler passed with the crawler still alive.
+    expect(judge('crawler', `{ status = 'done', reason = 'no zombie within 6', secs = 13, hits = { 'crawler', 'standing' }, alive = { crawler = true } }`).line).toMatch(
+      /^FAIL \(done while a zombie is still alive;.*alive: crawler\)$/,
+    );
     expect(judge('stomp', `{ ${done}, stomps = 3, hits = {} }`).ok).toBe(true);
     expect(judge('stomp', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, stomps = 0, hits = {}, alive = { downed = true } }`).line).toMatch(
       /^FAIL \(never stomped;/,
@@ -1764,6 +1927,35 @@ describe('Scenario.lua (test only)', () => {
     expect(out.reported).toEqual([
       'scenario crawler: PASS (fight done after 5 s: no zombie within 6; weapon melee; shots 0, shot hits 0, hits 2, stomps 0; first hit crawler; all dead)',
     ]);
+  });
+
+  it('crawler: a zombie gone from the zombie list counts as dead; one still there and alive fails it', () => {
+    const run = (standingDies: boolean) => runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local fightRun = { name = 'fight', status = 'running', startMs = 0, kind = 'melee', shots = 0 }
+      local reported = {}
+      local ctx = { startSkill = function() return fightRun end, stopSkill = function() end,
+        report = function(l) reported[#reported + 1] = l end }
+      Scenario.start('crawler', 3, PLAYER, 0, ctx)
+      Scenario.update(PLAYER, 0, ctx)
+      local crawler, standing = ZOMBIES[1], ZOMBIES[2]
+      Scenario.update(PLAYER, 600, ctx)
+      local bat = { __class = 'HandWeapon' }
+      function bat:isRanged() return false end
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, crawler, bat)
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, standing, bat)
+      crawler:removeFromSquare()                -- died: became a corpse, its old object never says dead
+      if ${standingDies} then standing.dead = true end
+      fightRun.status, fightRun.reason, fightRun.endMs = 'done', 'no zombie within 6', 5000
+      Scenario.update(PLAYER, 5000, ctx)
+      return reported
+    `) as string[];
+    expect(run(true)).toEqual([
+      'scenario crawler: PASS (fight done after 5 s: no zombie within 6; weapon melee; shots 0, shot hits 0, hits 2, stomps 0; first hit crawler; all dead)',
+    ]);
+    expect(run(false)[0]).toMatch(/^scenario crawler: FAIL \(done while a zombie is still alive;.*alive: standing\)$/);
   });
 
   it('all skips every scenario when the player carries a weapon of their own, and sums up', () => {
