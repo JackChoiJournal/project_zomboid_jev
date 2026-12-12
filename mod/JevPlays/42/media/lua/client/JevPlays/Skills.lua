@@ -202,8 +202,15 @@ local FLEE_STUCK_MS = 2500                   -- no step nearer the target for th
 local FLEE_TRIED_RADIUS = 3                  -- a failed target rules out the squares this close
 local CARDINAL = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
 
+-- Kahlua counts a nil argument: sq:isOutside(nil) throws "expected 0 arguments, got 1" (and dumps
+-- a stack trace each time), so the second argument is passed only when there is one.
 local function asksq(sq, name, other)
-    local ok, yes = pcall(function() return sq[name](sq, other) end)
+    local ok, yes
+    if other == nil then
+        ok, yes = pcall(function() return sq[name](sq) end)
+    else
+        ok, yes = pcall(function() return sq[name](sq, other) end)
+    end
     if ok then return yes end
     return nil
 end

@@ -22,6 +22,7 @@
 
 local Action = require('JevPlays/Action')
 local Rescue = require('JevPlays/Rescue')
+local Banner = require('JevPlays/Banner')
 local TestKit = require('JevPlays/TestKit')
 local Skills = require('JevPlays/Skills')
 
@@ -338,20 +339,20 @@ end
 
 Scenario.WALL_SEARCH = 10   -- cornered looks this far for a wall to stand against
 
---- An outdoor square within WALL_SEARCH tiles with a wall on one side and 4 free squares in a line
---- on the other: { x, y, z, away = angle to the open side }, nearest first, or nil.
-local function findWallSpot(player)
+--- Outdoor squares within WALL_SEARCH tiles with a wall on one side and 4 free squares in a line
+--- on the other: { x, y, z, away = angle to the open side }, nearest first.
+local function findWallSpots(player)
     local cell = getCell()
     local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
     local function open(x, y)
         local sq = cell:getGridSquare(x, y, pz)
         return sq and sq:isFree(false) and not sq:isWaterSquare() and sq or nil
     end
-    local best, bestD
+    local spots = {}
     for x = px - Scenario.WALL_SEARCH, px + Scenario.WALL_SEARCH do
         for y = py - Scenario.WALL_SEARCH, py + Scenario.WALL_SEARCH do
             local d = (x - px) * (x - px) + (y - py) * (y - py)
-            local sq = (not bestD or d < bestD) and open(x, y)
+            local sq = open(x, y)
             local outside = sq and (function() local ok, v = pcall(function() return sq:isOutside() end); return not ok or v ~= false end)()
             if sq and outside then
                 for _, dir in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
@@ -363,7 +364,7 @@ local function findWallSpot(player)
                             if not open(x - dir[1] * k, y - dir[2] * k) then clear = false; break end
                         end
                         if clear then
-                            best, bestD = { x = x, y = y, z = pz, away = math.atan2(-dir[2], -dir[1]) }, d
+                            spots[#spots + 1] = { x = x, y = y, z = pz, away = math.atan2(-dir[2], -dir[1]), d = d }
                             break
                         end
                     end
@@ -371,9 +372,15 @@ local function findWallSpot(player)
             end
         end
     end
-    return best
+    table.sort(spots, function(a, b)
+        if a.d ~= b.d then return a.d < b.d end
+        if a.x ~= b.x then return a.x < b.x end
+        return a.y < b.y
+    end)
+    return spots
 end
-Scenario.findWallSpot = findWallSpot
+Scenario.findWallSpots = findWallSpots
+Scenario.WALL_TRIES = 12   -- wall spots cornered tries before it gives up
 
 --- Squares for the scenario's zombies, one set per direction that has them all free and in a
 --- clear line from the player: the way the player faces first, then round the compass.
@@ -444,8 +451,82 @@ local function spawn(spot, kind, role)
 end
 
 -- The runner. One at a time; a new scenario.txt replaces the one running.
+----------------------------------------------------------------------------------------------
+-- The banner at the top of the screen (Banner.lua, tsk_28): what runs, what it tests, how it went.
+
+-- What each scenario tests, in a sentence.
+Scenario.DESC = {
+    gun = '戰鬥：只有一把有子彈的槍（fight 目前不用槍），要回報沒武器、不開槍',
+    ['melee-walk'] = '戰鬥：給球棒，殭屍在 4 格外，要走過去打死',
+    emptygun = '戰鬥：只有一把空槍，要回報沒武器',
+    ['downed-mixed'] = '戰鬥：一隻倒地、一隻站著，要先打站著的',
+    ['downed-only'] = '戰鬥：只有一隻倒地的殭屍，要走過去打死',
+    crawler = '戰鬥：一隻爬行、一隻站著，爬行的也要先處理',
+    stomp = '戰鬥：只有槍、殭屍倒地，要用踩的踩死、不開槍',
+    door = '戰鬥：殭屍在關著的門後，不能去打它',
+    flee = '逃跑：附近 3 隻殭屍，要跑開 8 格以上、不被咬',
+    cornered = '逃跑：背後是牆，殭屍從空曠那邊來，要繞開跑走',
+    loot = '搜刮：3 格外的箱子，要拿蘋果、水瓶、球棒，不拿破布',
+    eat = '吃：角色餓了，背包有蘋果，要吃下去',
+    drink = '喝：角色渴了，背包有水瓶，要喝下去',
+    idle = '待機：10 秒內待在原地不動',
+}
+
+-- The usual reasons, in Chinese; others are shown as the log has them.
+local CN_REASON = {
+    { 'moved less than', '跑不到 8 格' },
+    { 'bitten while fleeing', '逃跑時被咬' },
+    { 'the zombies are no farther away', '殭屍沒有變遠' },
+    { 'player died', '角色死了' },
+    { 'no free squares', '找不到位置放殭屍' },
+    { 'no squares where fight', '找不到 fight 看得到的位置放殭屍' },
+    { 'no wall', '附近沒有適合的牆' },
+    { 'no door', '附近沒有門' },
+    { 'did not walk', '沒有走過去' },
+    { 'did not take', '漏拿東西' },
+    { 'hunger did not go down', '飢餓沒有下降' },
+    { 'thirst did not go down', '口渴沒有下降' },
+    { 'the player moved', '角色移動了' },
+    { 'wait ended by itself', '待機自己結束了' },
+    { 'expected done', '技能沒有正常完成' },
+    { 'expected failed: no usable weapon', '應該回報沒武器' },
+    { 'a shot went off', '開了槍' },
+    { 'still running after', '超過時間還沒完成' },
+    { 'the player carries weapons', '角色身上有自己的武器' },
+    { 'replaced', '被新的指令取代' },
+}
+
+--- 'PASS' / 'FAIL：<why>' / 'SKIP：<why>' from a result line 'PASS (...)' / 'FAIL (why; facts)'.
+function Scenario.shortResult(line)
+    local kind = string.match(line or '', '^(%u+)') or '?'
+    if kind == 'PASS' then return 'PASS' end
+    local why = string.match(line, '^%u+ %((.-)[;)]') or string.match(line, '^%u+ %((.*)%)$') or ''
+    for _, r in ipairs(CN_REASON) do
+        if string.sub(why, 1, #r[1]) == r[1] then why = r[2]; break end
+    end
+    if #why > 60 then why = string.sub(why, 1, 57) .. '...' end
+    return kind .. '：' .. why
+end
+
+local function resultColor(text)
+    if string.sub(text, 1, 4) == 'PASS' then return Banner.GREEN end
+    if string.sub(text, 1, 4) == 'SKIP' then return Banner.YELLOW end
+    return Banner.RED
+end
+
 local current = nil
+local lastResult = nil   -- { label, text, untilMs } of the run that ended last
 local pending = {}   -- scenario commands waiting for the running one: { name, seq, times }
+
+local function queuedText()
+    if #pending == 0 then return nil end
+    local names = {}
+    for _, p in ipairs(pending) do
+        local t = tonumber(p.times) or 1
+        names[#names + 1] = p.name .. ((p.name ~= 'all' and t > 1) and (' x' .. t) or '')
+    end
+    return '下一個：' .. table.concat(names, '、')
+end
 
 -- Hits on spawned zombies, in order, from the game's own events.
 local function recordHit(target, weapon)
@@ -602,6 +683,28 @@ local function marked(container)
     return ok and out or {}
 end
 
+--- The inventory and loot windows: closed for every scenario but loot (tsk_28).
+local function showInventory(on)
+    pcall(function()
+        local inv, loot = getPlayerInventory(0), getPlayerLoot(0)
+        if inv then inv:setVisible(on) end
+        if loot then loot:setVisible(on) end
+    end)
+end
+Scenario.showInventory = showInventory
+
+--- Put the player back where the command started (current.home) when it is more than HOME_SLACK off.
+local function goHome(player, name)
+    local home = current and current.home
+    if not home then return end
+    local dx, dy = player:getX() - home.x, player:getY() - home.y
+    local far = math.sqrt(dx * dx + dy * dy)
+    if far > Scenario.HOME_SLACK then
+        pcall(function() player:teleportTo(home.x, home.y, home.z) end)
+        log(string.format('scenario %s: moved the player back %.1f tiles to where the scenario started', name, far))
+    end
+end
+
 --- Before the skill starts: what its judgement compares against.
 local function baseline(run, player)
     local b = { x = player:getX(), y = player:getY(), bitten = bitten(player) }
@@ -619,23 +722,28 @@ local function setUp(run, player)
         removed == 1 and '' or 's', cleared))
     -- Every run starts where the scenario started: after flee the player stands wherever it ran to,
     -- which may leave no room for the next run's zombies.
-    local home = current and current.home
-    if home then
-        local dx, dy = player:getX() - home.x, player:getY() - home.y
-        local far = math.sqrt(dx * dx + dy * dy)
-        if far > Scenario.HOME_SLACK then
-            pcall(function() player:teleportTo(home.x, home.y, home.z) end)
-            log(string.format('scenario %s: moved the player back %.1f tiles to where the scenario started',
-                run.def.name, far))
-        end
-    end
+    goHome(player, run.def.name)
+    showInventory(run.def.crate == true)
     if run.def.wall then
-        local spot = findWallSpot(player)
-        if not spot then return nil, 'no wall with open ground before it within ' .. Scenario.WALL_SEARCH .. ' tiles' end
-        pcall(function() player:teleportTo(spot.x + 0.5, spot.y + 0.5, spot.z) end)
-        run.openSide = spot.away
-        log(string.format('scenario %s: the player stands at %d,%d with a wall behind; the zombies come from the open side',
-            run.def.name, spot.x, spot.y))
+        -- Each wall spot is tried for real: stand there, then see whether the zombies fit on the open
+        -- side. One that does not is passed over; none at all is a SKIP, back where it started.
+        local spots = findWallSpots(player)
+        for i = 1, math.min(#spots, Scenario.WALL_TRIES) do
+            local spot = spots[i]
+            pcall(function() player:teleportTo(spot.x + 0.5, spot.y + 0.5, spot.z) end)
+            local sets = placeZombies(player, run.def.zombies, spot.away)
+            if #sets > 0 then
+                run.openSide, run.presetSets = spot.away, sets
+                log(string.format('scenario %s: the player stands at %d,%d with a wall behind; the zombies come from the open side',
+                    run.def.name, spot.x, spot.y))
+                break
+            end
+        end
+        if not run.presetSets then
+            goHome(player, run.def.name)
+            return nil, #spots == 0 and ('no wall with open ground before it within ' .. Scenario.WALL_SEARCH .. ' tiles')
+                or ('no wall spot within ' .. Scenario.WALL_SEARCH .. ' tiles with room for the zombies on the open side')
+        end
     end
     local wild = removeWild(player)
     if wild > 0 then
@@ -685,7 +793,7 @@ local function setUp(run, player)
         zombies = { spawn(found, 'standing', 'standing') }
     else
         specs = run.def.zombies
-        local sets = placeZombies(player, specs, run.openSide)
+        local sets = run.presetSets or placeZombies(player, specs, run.openSide)
         if #sets == 0 then return 'no free squares in a clear line from the player for the zombies' end
         -- Spawned zombies are checked the way fight checks them; a set fight would pass over is
         -- taken away and the next direction tried.
@@ -813,6 +921,7 @@ local function endScenario(run, player, ctx, ok, line)
     local label = run.def.name
     if current.times > 1 then label = string.format('%s (%d/%d)', label, current.index, current.times) end
     say(ctx, 'scenario ' .. label .. ': ' .. line)
+    lastResult = { label = label, text = Scenario.shortResult(line) }
     current.run = nil
     -- What this one placed goes before the next one sets up.
     removeCrate()
@@ -835,11 +944,30 @@ function Scenario.finish(player, now, ctx, why)
     log(string.format('scenario %s: cleaned up: removed %d zombie%s; testkit %s', current.name, removed,
         removed == 1 and '' or 's', cleared))
     setGod(player, current.godWas)
+    -- The next command starts where this one did, not where the last run left the player
+    -- (tsk_28: cornered left it against a wall and every later setup ran out of room).
+    if not Rescue.isDead(player) then goHome(player, current.name) end
+    showInventory(false)
+    local done
     if (current.name == 'all' or current.times > 1) and not why then
         local label = current.name == 'all' and 'all' or string.format('%s x%d', current.name, current.times)
         local line = string.format('scenario %s: %d/%d PASS', label, current.passed, current.ran)
         if current.skipped > 0 then line = line .. string.format(' (%d skipped)', current.skipped) end
         say(ctx, line)
+        done = string.format('%s 完成：%d/%d PASS', label, current.passed, current.ran)
+            .. (current.skipped > 0 and string.format('（%d 個 SKIP）', current.skipped) or '')
+        done = { text = done, color = current.passed == current.ran and Banner.GREEN or Banner.RED }
+    elseif why then
+        done = { text = current.name .. ' 已停止：' .. Scenario.shortResult('STOP (' .. why .. ')'):gsub('^STOP：', ''),
+            color = Banner.RED }
+    elseif lastResult then
+        done = { text = current.name .. ' 完成：' .. lastResult.text, color = resultColor(lastResult.text) }
+    end
+    if done then
+        local out = { done }
+        local q = queuedText()
+        if q then out[#out + 1] = { text = q, color = Banner.YELLOW } end
+        Banner.set(out, Scenario.SUMMARY_MS, now)
     end
     current = nil
     local nextUp = table.remove(pending, 1)
@@ -848,6 +976,45 @@ end
 
 function Scenario.running()
     return current ~= nil
+end
+
+local PHASE = { setup = '設置中', settling = '設置中', fighting = '執行中' }
+
+--- What the banner says while a command runs: { { text, color }, ... }, or nil.
+function Scenario.bannerLines(now)
+    if not current then return nil end
+    local run = current.run
+    local index = run and current.index or math.min(current.index + 1, #current.queue)
+    local def = current.queue[index] or {}
+    local title
+    if current.name == 'all' then
+        title = string.format('all %d/%d：%s', index, #current.queue, def.name or '')
+    elseif current.times > 1 then
+        title = string.format('%s %d/%d', current.name, index, current.times)
+    else
+        title = current.name
+    end
+    title = title .. ' · ' .. (run and PHASE[run.phase] or '準備中')
+    local out = { { text = '測試 ' .. title, color = Banner.WHITE } }
+    if Scenario.DESC[def.name] then out[#out + 1] = { text = Scenario.DESC[def.name], color = Banner.GREY } end
+    if lastResult and now then
+        lastResult.untilMs = lastResult.untilMs or (now + Scenario.RESULT_MS)
+        if now < lastResult.untilMs then
+            out[#out + 1] = { text = '上一次 ' .. lastResult.label .. '：' .. lastResult.text, color = resultColor(lastResult.text) }
+        end
+    end
+    local q = queuedText()
+    if q then out[#out + 1] = { text = q, color = Banner.YELLOW } end
+    return out
+end
+
+Scenario.RESULT_MS = 5000     -- a run's result stays on the banner this long
+Scenario.SUMMARY_MS = 15000   -- a command's summary stays this long (or until the next one starts)
+Scenario.BANNER_MS = 3000     -- the running banner goes if it is not refreshed (the scenario stopped)
+
+local function refreshBanner(now)
+    local out = Scenario.bannerLines(now)
+    if out then Banner.set(out, Scenario.BANNER_MS, now) end
 end
 
 --- 'died' or nil. God mode cannot be turned on from Lua, so zombies can really kill the test
@@ -896,7 +1063,13 @@ local function stopLost(player, now, ctx, lost)
 end
 
 --- Move the scenario on; called every tick, also once the player is dead.
+local step
 function Scenario.update(player, now, ctx)
+    step(player, now, ctx)
+    refreshBanner(now)
+end
+
+function step(player, now, ctx)
     if not current then return end
     protect(player)
     local lost = Scenario.playerLost(player)
@@ -915,6 +1088,7 @@ function Scenario.update(player, now, ctx)
         if skip then
             current.skipped = current.skipped + 1
             say(ctx, 'scenario ' .. def.name .. ': SKIP (' .. skip .. ')')
+            lastResult = { label = def.name, text = Scenario.shortResult('SKIP (' .. skip .. ')') }
             current.run, current.nextAt = nil, now + Scenario.GAP_MS
             removeCrate()
             unhideContainers()

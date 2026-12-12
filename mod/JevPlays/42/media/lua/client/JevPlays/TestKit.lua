@@ -145,6 +145,29 @@ function TestKit.run(player, kit, range)
     return kit .. ' failed: ' .. tostring(result)
 end
 
+TestKit.BANNER_MS = 6000   -- a revive / clearzombies result stays on the banner this long
+
+--- The banner line for a testkit result (tsk_28): revive and clearzombies only; nil for the
+--- item kits, which scenarios use quietly. { text, color }.
+function TestKit.bannerLine(kit, result)
+    if kit ~= 'revive' and kit ~= 'nozombies' then return nil end
+    local name = kit == 'revive' and 'revive' or 'clearzombies'
+    local Banner = require('JevPlays/Banner')
+    if string.find(result, ' failed: ', 1, true) then
+        local why = string.find(result, 'already dead', 1, true) and '角色已死，請在死亡畫面按「新角色」'
+            or string.match(result, ' failed: (.*)$')
+        return { text = name .. ' 失敗：' .. why, color = Banner.RED }
+    end
+    local n, r = string.match(result, 'removed (%d+) zombies? within (%d+) tiles')
+    if kit == 'revive' then
+        local was = string.match(result, '%(was: (.-)%)') or ''
+        was = was == 'nothing wrong' and '本來沒事' or ('原本 ' .. was)
+        return { text = string.format('revive：已補滿血（%s），清掉 %s 格內 %s 隻殭屍', was, r or '?', n or '?'),
+            color = Banner.GREEN }
+    end
+    return { text = string.format('clearzombies：清掉 %s 格內 %s 隻殭屍', r or '?', n or '?'), color = Banner.GREEN }
+end
+
 function TestKit.readFile()
     return Action.readFile(TestKit.FILE)
 end

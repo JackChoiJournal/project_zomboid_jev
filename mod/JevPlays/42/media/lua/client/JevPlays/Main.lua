@@ -13,6 +13,7 @@ local Skills = require('JevPlays/Skills')
 local TestKit = require('JevPlays/TestKit')
 local Scenario = require('JevPlays/Scenario')
 local MouseGuard = require('JevPlays/MouseGuard')
+local Banner = require('JevPlays/Banner')
 
 -- Build.lua is written by `npm run deploy` (bridge/src/deploy.ts) into the deployed copy only:
 -- it returns the git commit, so console.txt shows which code the game really loaded.
@@ -121,6 +122,8 @@ local function readTestkit(player)
     JevPlays.lastTestkitSeq = cmd.seq
     local result = TestKit.run(player, cmd.kit, cmd.range)
     print('[JevPlays] testkit: ' .. result)
+    local line = TestKit.bannerLine(cmd.kit, result)
+    if line then pcall(Banner.set, { line }, TestKit.BANNER_MS, getTimestampMs()) end
     JevPlays.testkit = { seq = cmd.seq, result = result }
 end
 
@@ -221,6 +224,9 @@ local function onTickEvenPaused()
     local alive = player ~= nil and not player:isDead()
     local ok, err = pcall(MouseGuard.update, alive)
     if not ok then logThrottled('mouse-guard', getTimestampMs(), 'mouse guard failed: ' .. tostring(err)) end
+    local paused = isGamePaused and isGamePaused() or false
+    local okB, errB = pcall(Banner.update, getTimestampMs(), paused)
+    if not okB then logThrottled('banner', getTimestampMs(), 'banner failed: ' .. tostring(errB)) end
 end
 
 Events.OnTick.Add(onTick)

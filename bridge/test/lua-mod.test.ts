@@ -2225,6 +2225,16 @@ const BODY = String.raw`
   end
 `;
 
+// The character's inventory and loot windows (ISInventoryPage), open to begin with.
+const WINDOWS = `
+  INV_WINDOW = { visible = true }
+  LOOT_WINDOW = { visible = true }
+  function INV_WINDOW:setVisible(b) self.visible = b end
+  function LOOT_WINDOW:setVisible(b) self.visible = b end
+  getPlayerInventory = function(n) return INV_WINDOW end
+  getPlayerLoot = function(n) return LOOT_WINDOW end
+`;
+
 describe('Scenario.lua (test only)', () => {
   it('parses scenario.txt like action.txt, and scenario is not a skill', () => {
     expect(
@@ -2669,10 +2679,12 @@ describe('Scenario.lua (test only)', () => {
       ${KIT_INV}
       ${SCENARIO_WORLD}
       ${OTHER_WORLD}
+      ${WINDOWS}
       local State = require('JevPlays/State')
       State.findContainers = function() return { { key = 'other' }, { key = '103,100,0,0,0' } } end
       local reported, started, ctx = RUN('loot', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
       Scenario.update(PLAYER, NOW, ctx)
+      local windowsDuring = INV_WINDOW.visible and LOOT_WINDOW.visible
       local crate = CRATES[1]
       local hiddenDuring = State.lootedContainers['other'] == true
       local crateFree = State.lootedContainers['103,100,0,0,0'] == nil
@@ -2691,10 +2703,13 @@ describe('Scenario.lua (test only)', () => {
       NOW = 6000; Scenario.update(PLAYER, NOW, ctx)       -- the queue is empty: clean up
       return { reported = reported, sprite = crate.sprite, explored = crate.box.explored,
         x = crate.square.x, y = crate.square.y, removed = crate.removed == true, hiddenDuring = hiddenDuring,
-        crateFree = crateFree, hiddenAfter = State.lootedContainers['other'] == true, inv = MARKED() }
+        crateFree = crateFree, hiddenAfter = State.lootedContainers['other'] == true, inv = MARKED(),
+        windowsDuring = windowsDuring, windowsAfter = INV_WINDOW.visible or LOOT_WINDOW.visible }
     `) as Record<string, unknown> & { reported: string[] };
     expect(out).toMatchObject({ sprite: 'carpentry_01_19', explored: true, x: 103, y: 100, removed: true,
       hiddenDuring: true, crateFree: true, hiddenAfter: false, inv: 0 });
+    // tsk_28: the inventory and loot windows are open for loot and closed when it ends
+    expect(out).toMatchObject({ windowsDuring: true, windowsAfter: false });
     expect(out.reported[0]).toBe(
       'scenario loot: PASS (loot done after 4 s: took 3 item(s); moved 0.0 tiles; took Base.Apple, Base.BaseballBat, Base.WaterBottle; left Base.RippedSheets)',
     );
@@ -2932,6 +2947,65 @@ describe('Scenario.lua (test only)', () => {
     expect(Object.keys(out.reported)).toHaveLength(0); // set up, nothing judged yet
   });
 
+  it('cornered (tsk_28): passes over a wall spot with no room for the zombies, and ends back where it started', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        function s:getZ() return 0 end
+        -- the nearest wall (x = 104|105) has no room on its open side off the middle row;
+        -- a second wall (x = 93|94) farther west has room
+        function s:isWallTo(o)
+          local lo, hi = math.min(x, o:getX()), math.max(x, o:getX())
+          return ((lo == 104 and hi == 105) or (lo == 93 and hi == 94)) and y >= 90 and y <= 110
+        end
+        -- the zombie squares off the middle row are taken on both sides of the near wall
+        function s:isFree() return not ((x == 101 or x == 108) and y ~= 100) end
+        return s
+      end
+      function PLAYER:teleportTo(x, y) self.x, self.y = x, y end
+      local reported, _, ctx = RUN('cornered', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      local stood = { x = PLAYER.x, y = PLAYER.y }
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      PLAYER.x = PLAYER.x + 12
+      SKILL.status, SKILL.reason, SKILL.endMs = 'done', 'arrived', 5600
+      NOW = 5600; Scenario.update(PLAYER, NOW, ctx)
+      NOW = 7000; Scenario.update(PLAYER, NOW, ctx)       -- queue empty: finish
+      return { stood = stood, after = { x = PLAYER.x, y = PLAYER.y }, running = Scenario.running(), reported = reported }
+    `) as { stood: { x: number; y: number }; after: { x: number; y: number }; running: boolean; reported: string[] };
+    expect(out.stood).toEqual({ x: 94.5, y: 100.5 });
+    expect(out.running).toBe(false);
+    expect(out.after).toEqual({ x: 100.5, y: 100.5 });
+    expect(out.reported[0]).toMatch(/^scenario cornered: PASS/);
+  });
+
+  it('cornered with no wall spot that fits (tsk_28): SKIP, and the player is back where it started', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        function s:getZ() return 0 end
+        function s:isWallTo(o) return math.min(x, o:getX()) == 104 and math.max(x, o:getX()) == 105 and y >= 90 and y <= 110 end
+        -- the zombie squares off the middle row are taken on both sides of the near wall
+        function s:isFree() return not ((x == 101 or x == 108) and y ~= 100) end
+        return s
+      end
+      function PLAYER:teleportTo(x, y) self.x, self.y = x, y end
+      local reported, _, ctx = RUN('cornered', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      return { x = PLAYER.x, y = PLAYER.y, reported = reported }
+    `) as { x: number; y: number; reported: string[] };
+    expect({ x: out.x, y: out.y }).toEqual({ x: 100.5, y: 100.5 });
+    expect(out.reported[0]).toBe('scenario cornered: SKIP (no wall spot within 10 tiles with room for the zombies on the open side)');
+  });
+
   it('a scenario sent while another runs waits its turn instead of cutting it short (tsk_27)', () => {
     const out = runLua(`
       ${KIT_INV}
@@ -3004,6 +3078,125 @@ describe('Scenario.lua (test only)', () => {
     expect(out.reported[9]).toMatch(/^scenario cornered: SKIP \(no wall with open ground before it within 10 tiles\)$/);
     expect([8, 10, 11, 12, 13].some((i) => out.reported[i]!.includes(': SKIP ('))).toBe(false);
     expect(out.reported[14]).toBe('scenario all: 0/5 PASS (9 skipped)');
+  });
+
+  describe('the banner at the top of the screen (tsk_28)', () => {
+    it('says what runs, what it tests and the phase; then the result; then the summary; and closes the inventory', () => {
+      const out = runLua(`
+        ${KIT_INV}
+        ${SCENARIO_WORLD}
+        ${OTHER_WORLD}
+        ${WINDOWS}
+        local Banner = require('JevPlays/Banner')
+        local seen = {}
+        local function snap(key) seen[key] = Banner.texts() end
+        local reported, started, ctx = RUN('idle', 2, function(name)
+          return { name = name, status = 'running', startMs = NOW }
+        end)
+        snap('start')
+        Scenario.update(PLAYER, NOW, ctx); snap('setup')
+        local windows = INV_WINDOW.visible or LOOT_WINDOW.visible
+        while #reported == 0 do
+          NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx)
+          if not seen.running and #started > 0 then snap('running') end
+        end
+        NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx); snap('result')
+        Scenario.start('flee', 99, PLAYER, NOW, ctx, 3)       -- queued behind idle
+        NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx); snap('queued')
+        while #reported < 3 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
+        snap('summary')
+        return { seen = seen, windows = windows, reported = reported }
+      `) as { seen: Record<string, string[]>; windows: boolean; reported: string[] };
+      expect(out.windows).toBe(false);
+      expect(out.seen.setup).toEqual(['測試 idle 1/2 · 設置中', '待機：10 秒內待在原地不動']);
+      expect(out.seen.running).toEqual(['測試 idle 1/2 · 執行中', '待機：10 秒內待在原地不動']);
+      expect(out.seen.result[0]).toMatch(/^測試 idle 2\/2 · /);
+      expect(out.seen.result).toContain('上一次 idle (1/2)：PASS');
+      expect(out.seen.queued).toContain('下一個：flee x3');
+      expect(out.reported[2]).toBe('scenario idle x2: 2/2 PASS');
+      // the queued flee starts at once, so its banner replaces the summary
+      expect(out.seen.summary[0]).toMatch(/^測試 flee 1\/3 · /);
+      expect(out.seen.summary).toContain('逃跑：附近 3 隻殭屍，要跑開 8 格以上、不被咬');
+    });
+
+    it('a summary stays 15 s, and paused time does not count', () => {
+      const out = runLua(`
+        local Banner = require('JevPlays/Banner')
+        local seen = {}
+        Banner.set({ { text = 'idle x2 完成：2/2 PASS' } }, 15000, 0)
+        Banner.update(0, false)
+        Banner.update(10000, true)      -- paused at 0..10 s: the 15 s now end at 25 s
+        Banner.update(20000, false); seen[1] = #Banner.texts()
+        Banner.update(24900, false); seen[2] = #Banner.texts()
+        Banner.update(25100, false); seen[3] = #Banner.texts()
+        Banner.set({ { text = 'x' } }, nil, 0)
+        Banner.update(999999, false); seen[4] = #Banner.texts()   -- no hold: until replaced
+        return seen
+      `) as number[];
+      expect(out).toEqual([1, 1, 0, 1]);
+    });
+
+    it('shows a one-line summary for a single run, and the reason when it stops', () => {
+      const out = runLua(`
+        ${KIT_INV}
+        ${SCENARIO_WORLD}
+        ${OTHER_WORLD}
+        local Banner = require('JevPlays/Banner')
+        local reported, started, ctx = RUN('idle', 1, function(name)
+          return { name = name, status = 'done', reason = 'odd', startMs = NOW }
+        end)
+        for _ = 1, 40 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
+        return { banner = Banner.texts(), running = Scenario.running() }
+      `) as { banner: string[]; running: boolean };
+      expect(out.running).toBe(false);
+      expect(out.banner).toEqual(['idle 完成：FAIL：待機自己結束了']);
+    });
+
+    it('puts the usual reasons in Chinese and keeps others as they are', () => {
+      const out = runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        return {
+          Scenario.shortResult('PASS (flee done after 8 s: arrived; moved 11.9 tiles)'),
+          Scenario.shortResult('FAIL (moved less than 8 tiles; flee done after 3 s)'),
+          Scenario.shortResult('FAIL (no free squares in a clear line from the player for the zombies)'),
+          Scenario.shortResult('SKIP (no door with a free square behind it within 5 tiles)'),
+          Scenario.shortResult('FAIL (something new; facts)'),
+        }
+      `) as string[];
+      expect(out).toEqual(['PASS', 'FAIL：跑不到 8 格', 'FAIL：找不到位置放殭屍', 'SKIP：附近沒有門', 'FAIL：something new']);
+    });
+
+    it('every scenario has a Chinese description', () => {
+      const out = runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local missing = {}
+        for _, def in ipairs(Scenario.LIST) do if not Scenario.DESC[def.name] then missing[#missing + 1] = def.name end end
+        return { n = #missing, missing = table.concat(missing, ',') }
+      `) as { n: number; missing: string };
+      expect(out).toEqual({ n: 0, missing: '' });
+    });
+
+    it('revive and clearzombies get one line; the item kits none', () => {
+      const out = runLua(`
+        local TestKit = require('JevPlays/TestKit')
+        local Rescue = require('JevPlays/Rescue')
+        local function t(kit, result) local l = TestKit.bannerLine(kit, result); return l and l.text or 'none' end
+        return {
+          t('revive', 'revive healed the player (was: bitten 1); removed 2 zombies within 10 tiles'),
+          t('revive', 'revive healed the player (was: nothing wrong); removed 0 zombies within 10 tiles'),
+          t('nozombies', 'clearzombies removed 1 zombie within 20 tiles'),
+          t('nozombies', 'clearzombies failed: ' .. Rescue.DEAD_ADVICE),
+          t('gun', 'gun added M9'),
+        }
+      `) as string[];
+      expect(out).toEqual([
+        'revive：已補滿血（原本 bitten 1），清掉 10 格內 2 隻殭屍',
+        'revive：已補滿血（本來沒事），清掉 10 格內 0 隻殭屍',
+        'clearzombies：清掉 20 格內 1 隻殭屍',
+        'clearzombies 失敗：角色已死，請在死亡畫面按「新角色」',
+        'none',
+      ]);
+    });
   });
 });
 
@@ -3127,13 +3320,18 @@ describe('flee picks a way out it can walk to and go on from (tsk_27)', () => {
       local square = SQUARE
       SQUARE = function(x, y)
         local s = square(x, y)
-        function s:isWaterSquare() return x >= 106 end
+        -- As strict as Kahlua: an extra argument, even nil, is an error.
+        function s:isWaterSquare(...) if select('#', ...) > 0 then error('expected 0 arguments, got 1') end return x >= 106 end
+        function s:isOutside(...) if select('#', ...) > 0 then error('expected 0 arguments, got 1') end return true end
         return s
       end
       local run = Skills.start('flee', PLAYER, 0, 1)
-      return { status = run.status, target = TARGET(run) }
-    `) as { status: string; target: { x: number; y: number } };
+      local inWater = 0
+      for key, node in pairs(Skills.fleeReachable(PLAYER)) do if node.x >= 106 then inWater = inWater + 1 end end
+      return { status = run.status, target = TARGET(run), inWater = inWater }
+    `) as { status: string; target: { x: number; y: number }; inWater: number };
     expect(out.status).toBe('running');
+    expect(out.inWater).toBe(0); // the search never steps into the water
     expect(out.target.x).toBeLessThan(106);
     expect(Math.abs(out.target.y - 100)).toBeGreaterThanOrEqual(8); // round the water, not into it
   });
