@@ -739,7 +739,9 @@ function Scenario.finish(player, now, ctx, why)
     if current.run and current.run.phase == 'fighting' then ctx.stopSkill() end
     if why then say(ctx, 'scenario ' .. current.name .. ': stopped (' .. why .. ')') end
     local removed = removeMarked()
-    local cleared = TestKit.run(player, 'clear')
+    -- A dead player's inventory may refuse: cleaning up must still go on.
+    local okC, cleared = pcall(TestKit.run, player, 'clear')
+    if not okC then cleared = 'clear failed: ' .. tostring(cleared) end
     removeCrate()
     unhideContainers()
     log(string.format('scenario %s: cleaned up: removed %d zombie%s; testkit %s', current.name, removed,
@@ -758,9 +760,40 @@ function Scenario.running()
     return current ~= nil
 end
 
---- Move the scenario on; called every tick.
+--- 'died', 'infected' or nil. God mode cannot be turned on from Lua, so zombies can really
+--- kill or infect the test character (cnv_23 msg_90).
+function Scenario.playerLost(player)
+    local okD, dead = pcall(function() return player:isDead() end)
+    if okD and dead then return 'died' end
+    local okI, infected = pcall(function() return player:getBodyDamage():IsInfected() end)
+    if okI and infected then return 'infected' end
+    return nil
+end
+
+--- The player died or was infected: fail the scenario that was running, drop the rest of
+--- `all` or the repeat, and ask for a new test character.
+local function stopLost(player, now, ctx, lost)
+    local run = current.run
+    if run then
+        local line = 'FAIL (player ' .. lost
+        if run.fight then
+            local ok, obs = pcall(observe, run, run.fight, now)
+            if ok and obs then line = line .. '; ' .. facts(obs) end
+        end
+        if run.phase == 'fighting' then pcall(ctx.stopSkill) end
+        endScenario(run, player, ctx, false, line .. ')')
+    end
+    local left = #current.queue - current.index
+    local summary = string.format('%d/%d PASS', current.passed, current.ran)
+    Scenario.finish(player, now, ctx, string.format('player %s; %s; %d not run', lost, summary, left))
+    say(ctx, 'scenario stopped: start a new test character')
+end
+
+--- Move the scenario on; called every tick, also once the player is dead.
 function Scenario.update(player, now, ctx)
     if not current then return end
+    local lost = Scenario.playerLost(player)
+    if lost then return stopLost(player, now, ctx, lost) end
     local run = current.run
     if not run then
         if now < current.nextAt then return end

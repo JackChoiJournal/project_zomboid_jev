@@ -2741,6 +2741,63 @@ describe('Scenario.lua (test only)', () => {
     expect(out.reported[5]).toBe('scenario idle x5: 4/5 PASS');
   });
 
+  it('infected mid-repeat (tsk_23): that run fails, the rest are dropped, and it asks for a new character', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      INFECTED = false
+      function PLAYER:getBodyDamage()
+        return { RestoreToFullHealth = function() end, getNumPartsBitten = function() return BITES end,
+          IsInfected = function() return INFECTED end }
+      end
+      local stopped = 0
+      local reported, started, ctx = RUN('idle', 5, function(name)
+        return { name = name, status = 'running', startMs = NOW }
+      end)
+      ctx.stopSkill = function() stopped = stopped + 1 end
+      for _ = 1, 30 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end   -- run 1 passes, run 2 is running
+      local before = #started
+      BITES, INFECTED = 1, true
+      NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx)
+      for _ = 1, 60 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, running = Scenario.running(), before = before, after = #started }
+    `) as { reported: string[]; running: boolean; before: number; after: number };
+    expect(out.before).toBe(2);
+    expect(out.after).toBe(2);
+    expect(out.running).toBe(false);
+    expect(out.reported).toHaveLength(4);
+    expect(out.reported[0]).toMatch(/^scenario idle \(1\/5\): PASS/);
+    expect(out.reported[1]).toMatch(/^scenario idle \(2\/5\): FAIL \(player infected; wait running after \d+ s/);
+    expect(out.reported[2]).toBe('scenario idle: stopped (player infected; 1/2 PASS; 3 not run)');
+    expect(out.reported[3]).toBe('scenario stopped: start a new test character');
+  });
+
+  it('died during all (tsk_23): fails the scenario it died in and runs no more', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      DEAD = false
+      function PLAYER:isDead() return DEAD end
+      local reported, started, ctx = RUN('all', 1, function(name)
+        return { name = name, status = 'running', startMs = NOW }
+      end)
+      Scenario.update(PLAYER, NOW, ctx)                  -- gun: set up
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)       -- gun: fight starts
+      DEAD = true
+      NOW = 1100; Scenario.update(PLAYER, NOW, ctx)
+      for _ = 1, 30 do NOW = NOW + 1000; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, running = Scenario.running(), started = started }
+    `) as { reported: string[]; running: boolean; started: string[] };
+    expect(out.started).toEqual(['fight']);
+    expect(out.running).toBe(false);
+    expect(out.reported[0]).toMatch(/^scenario gun: FAIL \(player died; /);
+    expect(out.reported[1]).toBe('scenario all: stopped (player died; 0/1 PASS; 12 not run)');
+    expect(out.reported[2]).toBe('scenario stopped: start a new test character');
+    expect(out.reported).toHaveLength(3);
+  });
+
   it('all skips every scenario when the player carries a weapon of their own, and sums up', () => {
     const out = runLua(`
       ${KIT_INV}

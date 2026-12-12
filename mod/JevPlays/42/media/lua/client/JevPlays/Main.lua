@@ -173,6 +173,11 @@ local function onTick()
     local player = getPlayer()
     if not player or player:isDead() then
         pcall(Skills.restoreCamera) -- a fight that held the camera will not end now
+        -- A scenario still running must say the player died and clean up.
+        if player and Scenario.running() then
+            local okSc, errSc = pcall(Scenario.update, player, now, scenarioCtx)
+            if not okSc then logThrottled('scenario-update', now, 'scenario update failed: ' .. tostring(errSc)) end
+        end
         return
     end
 
