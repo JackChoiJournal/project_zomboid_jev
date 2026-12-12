@@ -1,0 +1,1282 @@
+-- The skills the bridge can ask for: flee, fight, loot, eat, wait.
+-- Each skill queues the game's own timed actions (ISTimedActionQueue) and pathfinding;
+-- nothing simulates key presses. Classes were checked against the Build 42 game Lua
+-- (media/lua/client/TimedActions, media/lua/shared/TimedActions, luautils).
+--
+-- A run is a table { name, status = 'running'|'done'|'failed', reason, startMs, endMs, ... }.
+-- Skills.start makes one, Skills.update moves it on, Skills.stop ends it early.
+
+local State = require('JevPlays/State')
+
+local Skills = {}
+
+-- Which kind of weapon fight tries first; the next kind is used when one cannot be (no weapon,
+-- out of ammo). Kinds: 'firearm', 'melee'. Change the order here to prefer melee.
+Skills.WEAPON_ORDER = { 'firearm', 'melee' }
+
+-- fight's range in tiles: it goes after the nearest zombie within this, aims a gun at it, walks up
+-- to it with a melee weapon, and is done when none is left within it.
+Skills.FIGHT_RANGE = 6
+
+-- Real-time limits from the plan. eat has none in the plan; 60 s only keeps it from hanging.
+Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000 }
+
+local FLEE_SAFE_RADIUS = 20
+local FLEE_MIN_DIST, FLEE_MAX_DIST = 10, 15
+local FLEE_MAX_TRIES = 4
+local FIGHT_REWALK_DIST = 1.5    -- re-path a melee walk when the zombie has moved this far from its target
+local FIGHT_SWING_MS = 800       -- at most one swing per 0.8 s
+local FIGHT_AIM_MS = 600         -- aim this long before the first shot
+local FIGHT_SHOT_MS = 1000       -- at most one shot per second
+local FIGHT_BALLISTICS_WAIT_MS = 2000 -- aiming this long with no ballistics controller: give up the gun
+local FIGHT_AFTER_SHOT_MS = 100  -- after a shot, wait this long before racking or reloading
+local FIGHT_MAX_EQUIPS = 2       -- times in a row to take the gun out again before giving it up
+-- The game stomps a zombie on the ground only nearer than 0.6 tiles (CombatManager.calculateAttackVars:
+-- aimAtFloor needs targetDistance < 0.6), measured its own way: stomp from 0.5 so a 0.6 here is not
+-- a shove at the air (tsk_15: stomps at "0.6 tiles" did nothing).
+local FIGHT_STOMP_REACH = 0.5
+local FIGHT_MAX_RELOADS = 4      -- rack/reload attempts in a row without a shot before giving up the gun
+local FIGHT_RELOAD_RETRY_MS = 600 -- the same rack/reload asked again only after this long
+local FIGHT_SETTLE_MAX_MS = 1500 -- wait at most this long for the aim to settle before a shot
+local FIGHT_AIM_MISS = 0.25      -- the gun must point within this many tiles of the zombie to shoot
+local FIGHT_WALK_LOG_MS = 2000   -- a walk re-asked toward the same spot is logged again only after this
+local LOOT_MAX_CANDIDATES = 5
+
+-- Containers loot could not reach this session, so it does not walk at them again.
+Skills.unreachable = {}
+
+local function log(msg)
+    print('[JevPlays] ' .. msg)
+end
+Skills.log = log
+
+local function queued(action)
+    return action ~= nil and ISTimedActionQueue.hasAction(action)
+end
+
+local function asks(z, name)
+    local ok, yes = pcall(function() return z[name](z) end)
+    if ok then return yes end
+    return nil
+end
+
+--- Is the zombie lying on the ground: fallen, knocked down, crawling, or playing dead? A check
+--- the game does not answer counts as standing.
+local function isDown(z)
+    for _, name in ipairs({ 'isOnFloor', 'isProne', 'isKnockedDown', 'isFakeDead', 'isCrawling' }) do
+        if asks(z, name) == true then return true end
+    end
+    return false
+end
+Skills.isDown = isDown
+
+--- 'standing'; 'crawler': on the ground and crawling at the player, still able to bite
+--- (IsoZombie.isCrawling, or isCanWalk false: legs gone); or 'helpless': knocked down and not up
+--- yet, or playing dead (isKnockedDown, isOnFloor, isFakeDead) (tsk_13).
+local function zombieKind(z)
+    if not isDown(z) then return 'standing' end
+    if asks(z, 'isFakeDead') == true then return 'helpless' end
+    if asks(z, 'isCrawling') == true or asks(z, 'isCanWalk') == false then return 'crawler' end
+    return 'helpless'
+end
+Skills.zombieKind = zombieKind
+
+--- Live zombies on the player's floor within radius: { zombie, dist, dx, dy, kind, down }.
+--- Standing and crawling zombies come first, nearest first: both can bite. Helpless ones on the
+--- ground come after all of them, nearest first (tsk_12, tsk_13).
+local function zombiesNear(player, radius)
+    local px, py, pz = player:getX(), player:getY(), player:getZ()
+    local found = {}
+    local zombies = getCell():getZombieList()
+    for i = 0, zombies:size() - 1 do
+        local z = zombies:get(i)
+        if z and not z:isDead() and math.abs(z:getZ() - pz) < 1 then
+            local dx, dy = z:getX() - px, z:getY() - py
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if dist <= radius then
+                local kind = zombieKind(z)
+                found[#found + 1] = { zombie = z, dist = dist, dx = dx, dy = dy, kind = kind,
+                    down = kind ~= 'standing' }
+            end
+        end
+    end
+    table.sort(found, function(a, b)
+        local ah, bh = a.kind == 'helpless', b.kind == 'helpless'
+        if ah ~= bh then return not ah end
+        return a.dist < b.dist
+    end)
+    return found
+end
+Skills.zombiesNear = zombiesNear
+
+--- Can the player see the zombie and get to it in a straight line? The game's own checks:
+--- IsoGameCharacter.CanSee (LosUtil.lineClear: walls and closed doors block the view) and
+--- LosUtil.lineClearCollide (walls, windows and closed doors block the way). A check the game
+--- does not answer is passed, so a missing one never hides every zombie.
+local function canSeeAndReach(player, z)
+    local okSee, sees = pcall(function() return player:CanSee(z) end)
+    if okSee and sees == false then return false end
+    local okWay, blocked = pcall(function()
+        return LosUtil.lineClearCollide(math.floor(z:getX()), math.floor(z:getY()), math.floor(z:getZ()),
+            math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ()), false)
+    end)
+    if okWay and blocked == true then return false end
+    return true
+end
+Skills.canSeeAndReach = canSeeAndReach
+
+local function distTo(player, sq)
+    local dx, dy = sq:getX() + 0.5 - player:getX(), sq:getY() + 0.5 - player:getY()
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+local function transferIfNeeded(player, item)
+    -- Items in a bag the player carries go to the main inventory first; dontWalk = true.
+    if luautils.haveToBeTransfered(player, item, true) then
+        local action = ISInventoryTransferUtil.newInventoryTransferAction(
+            player, item, item:getContainer(), player:getInventory())
+        ISTimedActionQueue.add(action)
+        return action
+    end
+    return nil
+end
+
+----------------------------------------------------------------------------------------------
+-- flee: run 10-15 tiles away from the zombies.
+-- Ends: arrived, no zombie within 20, or 15 s.
+
+local flee = {}
+
+local function pickFleeSquare(player, zeds, tried)
+    -- Away from the zombies, nearer ones weigh more.
+    local ax, ay = 0, 0
+    for i = 1, #zeds do
+        local z = zeds[i]
+        local d = math.max(z.dist, 0.5)
+        ax = ax - (z.dx / d) / d
+        ay = ay - (z.dy / d) / d
+    end
+    local base
+    if ax == 0 and ay == 0 then
+        base = ZombRandFloat(0, 2 * math.pi)
+    else
+        base = math.atan2(ay, ax)
+    end
+    local cell = getCell()
+    local px, py, pz = player:getX(), player:getY(), math.floor(player:getZ())
+    local offsets = { 0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5 } -- radians, about 30 degrees apart
+    for _, off in ipairs(offsets) do
+        local angle = base + off
+        for d = FLEE_MAX_DIST, FLEE_MIN_DIST, -1 do
+            local x = math.floor(px + math.cos(angle) * d)
+            local y = math.floor(py + math.sin(angle) * d)
+            local key = x .. ',' .. y
+            if not tried[key] then
+                local sq = cell:getGridSquare(x, y, pz)
+                if sq and sq:isFree(false) and not sq:isWaterSquare() then
+                    tried[key] = true
+                    return sq
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function fleeWalk(run, player)
+    local zeds = zombiesNear(player, FLEE_SAFE_RADIUS)
+    local sq = pickFleeSquare(player, zeds, run.tried)
+    if not sq then return false end
+    run.target = sq
+    run.tries = run.tries + 1
+    run.walk = ISWalkToTimedAction:new(player, sq)
+    ISTimedActionQueue.add(run.walk)
+    return true
+end
+
+function flee.start(run, player)
+    run.tried, run.tries = {}, 0
+    if #zombiesNear(player, FLEE_SAFE_RADIUS) == 0 then
+        return 'done', 'no zombie within 20'
+    end
+    if not fleeWalk(run, player) then
+        return 'failed', 'no free square 10-15 tiles away'
+    end
+end
+
+function flee.update(run, player)
+    pcall(function() player:setRunning(true) end)
+    if #zombiesNear(player, FLEE_SAFE_RADIUS) == 0 then
+        return 'done', 'no zombie within 20'
+    end
+    if queued(run.walk) then return nil end
+    if run.target and distTo(player, run.target) <= 2 then
+        return 'done', 'arrived'
+    end
+    -- The walk ended without arriving: the path failed. Try another square.
+    if run.tries >= FLEE_MAX_TRIES or not fleeWalk(run, player) then
+        return 'failed', 'no path away from the zombies'
+    end
+end
+
+function flee.stop(run, player)
+    pcall(function() player:setRunning(false) end)
+end
+
+----------------------------------------------------------------------------------------------
+-- fight: use a weapon on the nearest zombie, trying the kinds in Skills.WEAPON_ORDER in turn.
+--   firearm: equip a gun that can fire or be reloaded, aim at the nearest zombie and shoot;
+--            rack or reload with the game's own actions when it is empty.
+--   melee:   equip the best melee weapon; walk up to the nearest zombie (the game's own
+--            ISWalkToTimedAction) until it is in the weapon's reach, then face it and swing.
+-- A kind that cannot be used, or stops being usable (out of ammo), hands over to the next kind.
+-- Ends: no zombie within Skills.FIGHT_RANGE, or 20 s. Fails at once when no kind has a usable weapon.
+
+local fight = {}
+
+local function weaponScore(item)
+    local maxC = item:getConditionMax()
+    local cond = (maxC and maxC > 0) and (item:getCondition() / maxC) or 1
+    return item:getMaxDamage() * cond
+end
+
+local function isMeleeWeapon(item)
+    return instanceof(item, 'HandWeapon') and not item:isBroken() and not item:isAimedFirearm()
+end
+
+local function isRangedWeapon(item)
+    local ok, yes = pcall(function()
+        return instanceof(item, 'HandWeapon') and (item:isRanged() or item:isAimedFirearm())
+    end)
+    return ok and yes
+end
+
+local function isFirearm(item)
+    local ok, yes = pcall(function()
+        return instanceof(item, 'HandWeapon') and item:isAimedFirearm() and not item:isBroken()
+    end)
+    return ok and yes
+end
+
+-- The game swings and shoots through CombatManager.attackCollisionCheck, which calls the
+-- player's BallisticsController. When that is null the NullPointerException is thrown from the
+-- animation update, outside Lua: no pcall catches it and the game drops to the main menu
+-- (tsk_4). So never attack without one: ask for it, let the game make it (updateBallistics),
+-- and give up on the attack if it is still missing.
+local function ballisticsReady(player)
+    local ok, bc = pcall(function() return player:getBallisticsController() end)
+    if ok and bc ~= nil then return true end
+    pcall(function() player:updateBallistics() end)
+    ok, bc = pcall(function() return player:getBallisticsController() end)
+    return ok and bc ~= nil
+end
+Skills.ballisticsReady = ballisticsReady
+
+--- Anything in the player's action queue (equip, reload, rack), or an action still playing.
+local function busy(player)
+    local ok, q = pcall(ISTimedActionQueue.getTimedActionQueue, player)
+    if ok and q and q.queue and #q.queue > 0 then return true end
+    local ok2, doing = pcall(ISTimedActionQueue.isPlayerDoingAction, player)
+    return ok2 and doing == true
+end
+
+local function equip(run, player, item)
+    transferIfNeeded(player, item)
+    run.equip = ISEquipWeaponAction:new(player, item, 50, true, item:isTwoHandWeapon())
+    ISTimedActionQueue.add(run.equip)
+    log('fight: equipping ' .. item:getDisplayName())
+end
+
+local function stopAiming(run, player)
+    run.aimSince = nil
+    pcall(function() player:setIsAiming(false) end)
+end
+
+-- While the player aims, the game pans the camera toward the mouse cursor when the option
+-- "Pan Camera While Aiming" is on (PlayerCamera.update reads IsoPlayer.isAiming,
+-- Core.getOptionPanCameraWhileAiming and Mouse.getXA/getYA). fight aims with the mouse left
+-- wherever the person put it, often outside the game window, so the view ran off (tsk_7).
+-- fight turns the option off while it runs and puts the person's own setting back at the end.
+-- Only the setting in memory changes; nothing is written to options.ini.
+--
+-- The end of a fight is not the end of aiming: IsoGameCharacter.isAiming() stays true while
+-- the swing animation plays (isPerformingHostileAnimation), whatever setIsAiming(false) says.
+-- A fight often ends on the hit, mid-swing; putting the option back then panned the view to
+-- the mouse for the rest of the swing and back (tsk_8). So the setting goes back only once
+-- the player has stopped aiming, checked every tick, or after CAMERA_RELEASE_MAX_MS.
+local CAMERA_RELEASE_MAX_MS = 5000
+local cameraSetting = nil  -- the person's setting while fight holds the camera, else nil
+local releaseSince = nil   -- when the fight that held it ended, while waiting to put it back
+local function holdCamera()
+    releaseSince = nil
+    if cameraSetting ~= nil then return end
+    local ok, on = pcall(function() return getCore():getOptionPanCameraWhileAiming() end)
+    if not ok then return end
+    cameraSetting = on == true
+    if cameraSetting then
+        pcall(function() getCore():setOptionPanCameraWhileAiming(false) end)
+    end
+end
+--- Put the person's setting back now.
+local function restoreCamera()
+    if cameraSetting == nil then return end
+    if cameraSetting then
+        pcall(function() getCore():setOptionPanCameraWhileAiming(true) end)
+    end
+    cameraSetting, releaseSince = nil, nil
+end
+Skills.restoreCamera = restoreCamera
+--- Every tick: once a fight has ended, put the setting back when the player no longer aims.
+local function settleCamera(player, now)
+    if cameraSetting == nil or releaseSince == nil then return end
+    local ok, aiming = pcall(function() return player:isAiming() end)
+    local waited = now - releaseSince
+    if ok and aiming == true and waited < CAMERA_RELEASE_MAX_MS then return end
+    restoreCamera()
+    log(string.format('camera: pan-while-aiming setting put back %d ms after the fight ended (%s)',
+        waited, (ok and aiming == true) and 'still aiming' or 'player stopped aiming'))
+end
+Skills.settleCamera = settleCamera
+--- A fight ended: put the setting back as soon as the player stops aiming.
+local function releaseCamera(player, now)
+    if cameraSetting == nil then return end
+    releaseSince = now
+    settleCamera(player, now)
+end
+
+--- Degrees between where the player faces and where the zombie is (0 = straight at it), or nil.
+--- While aiming, the game turns the player toward the mouse reticle every frame
+--- (IsoPlayer.updateInternal2 sets the forward direction from getAimVector), which can undo
+--- faceThisObject; this number shows in console.txt whether a shot was pointed at the zombie.
+local function aimError(player, zombie)
+    local ok, deg = pcall(function()
+        local f = player:getForwardDirection()
+        local want = math.atan2(zombie:getY() - player:getY(), zombie:getX() - player:getX())
+        local a = want - math.atan2(f:getY(), f:getX())
+        while a > math.pi do a = a - 2 * math.pi end
+        while a < -math.pi do a = a + 2 * math.pi end
+        return math.abs(a) * 180 / math.pi
+    end)
+    if ok and type(deg) == 'number' then return deg end
+    return nil
+end
+Skills.aimError = aimError
+
+local function aimText(deg)
+    if not deg then return 'facing unknown' end
+    return string.format('facing off by %d deg', math.floor(deg + 0.5))
+end
+
+--- Degrees between where the gun points and the zombie, or nil. The shot leaves the gun model's
+--- muzzle (BallisticsController.calculateMuzzlePosition), which follows the animated body and
+--- its upper-body twist (IsoGameCharacter.getLookAngleRadians), not the forward direction that
+--- faceThisObject sets at once: the body turns over a few ticks. tsk_15: shots fired the tick
+--- the player was turned all missed.
+local function gunAimError(player, zombie)
+    local ok, deg = pcall(function()
+        local look = player:getLookAngleRadians()
+        if type(look) ~= 'number' then return nil end
+        local want = math.atan2(zombie:getY() - player:getY(), zombie:getX() - player:getX())
+        local a = want - look
+        while a > math.pi do a = a - 2 * math.pi end
+        while a < -math.pi do a = a + 2 * math.pi end
+        return math.abs(a) * 180 / math.pi
+    end)
+    if ok and type(deg) == 'number' then return deg end
+    return nil
+end
+Skills.gunAimError = gunAimError
+
+--- The player's aiming delay: it starts at the gun's aiming time when aiming starts, goes back up
+--- after each shot, and counts down while the player holds aim. Each point of it is a point off
+--- the hit chance (CombatManager.calculateHitChanceData, getAimDelayPenalty). nil if unreadable.
+local function aimingDelay(player)
+    local ok, d = pcall(function() return player:getAimingDelay() end)
+    if ok and type(d) == 'number' then return d end
+    return nil
+end
+
+--- Why the aim is not settled for a shot at `nearest`, or nil when it is: the gun points within
+--- FIGHT_AIM_MISS tiles of the zombie and the aiming delay has run out. What the game does not
+--- say is passed.
+local function aimNotSettled(player, nearest)
+    local deg = gunAimError(player, nearest.zombie)
+    if deg then
+        local miss = nearest.dist * math.sin(math.min(deg, 90) * math.pi / 180)
+        if miss > FIGHT_AIM_MISS then
+            return string.format('the gun points %.2f tiles beside the zombie (%d deg)', miss, math.floor(deg + 0.5))
+        end
+    end
+    local delay = aimingDelay(player)
+    if delay and delay > 0 then return string.format('aiming delay %.1f', delay) end
+    return nil
+end
+
+--- ', gun off by N deg, aiming delay D, vertical aim V deg' for what the game says; '' for none.
+local function gunAimText(player, zombie)
+    local parts = {}
+    local deg = gunAimError(player, zombie)
+    if deg then parts[#parts + 1] = string.format('gun off by %d deg', math.floor(deg + 0.5)) end
+    local delay = aimingDelay(player)
+    if delay then parts[#parts + 1] = string.format('aiming delay %.1f', delay) end
+    local ok, v = pcall(function() return player:getCurrentVerticalAimAngle() end)
+    if ok and type(v) == 'number' then parts[#parts + 1] = string.format('vertical aim %d deg', math.floor(v + 0.5)) end
+    if #parts == 0 then return '' end
+    return ', ' .. table.concat(parts, ', ')
+end
+
+local GROUND = {}   -- attacks on a zombie on the ground; filled in below
+local WEAPONS = {}
+
+-- firearm -----------------------------------------------------------------------------------
+
+local FIRE = {}
+WEAPONS.firearm = FIRE
+
+--- Loose rounds in the inventory (bags included) of the ammo this gun takes.
+local function looseRounds(player, gun)
+    local ok, n = pcall(function()
+        return player:getInventory():getItemCountRecurse(gun:getAmmoType():getItemKey())
+    end)
+    return (ok and n) or 0
+end
+
+--- What the gun needs before it fires: 'ready', 'rack', 'reload', or nil when it cannot be made
+--- to fire with what the player carries. Same checks as the game's reload code
+--- (ISReloadWeaponAction.canShoot / canRack / BeginAutomaticReload).
+local function gunState(player, gun)
+    if ISReloadWeaponAction.canShoot(player, gun) then return 'ready' end
+    if ISReloadWeaponAction.canRack(gun) then return 'rack' end
+    if gun:isJammed() then return nil end
+    if gun:getMagazineType() then
+        local mag = gun:getBestMagazine(player)
+        if mag and mag:getCurrentAmmoCount() > 0 then return 'reload' end
+        if (mag or gun:isContainsClip()) and looseRounds(player, gun) > 0 then return 'reload' end
+        return nil
+    end
+    if gun:getAmmoType() and gun:getCurrentAmmoCount() < gun:getMaxAmmo()
+        and looseRounds(player, gun) > 0 then
+        return 'reload'
+    end
+    return nil
+end
+Skills.gunState = gunState
+
+local function safeGunState(player, gun)
+    local ok, state = pcall(gunState, player, gun)
+    if ok then return state end
+    return nil
+end
+
+local STATE_RANK = { ready = 3, rack = 2, reload = 1 }
+
+--- The gun to use: the one in hand if it can be made to fire, else the readiest one carried.
+function FIRE.pick(player)
+    local held = player:getPrimaryHandItem()
+    if held and isFirearm(held) and safeGunState(player, held) then return held end
+    local guns = player:getInventory():getAllEvalRecurse(isFirearm)
+    local best, bestRank = nil, 0
+    for i = 0, guns:size() - 1 do
+        local gun = guns:get(i)
+        local rank = STATE_RANK[safeGunState(player, gun)] or 0
+        if rank > bestRank then best, bestRank = gun, rank end
+    end
+    if best then return best end
+    return nil, 'no gun with ammo'
+end
+
+--- Rounds the gun holds: in the tube or magazine plus one in the chamber. nil if unreadable.
+local function rounds(gun)
+    local ok, n = pcall(function()
+        local c = gun:getCurrentAmmoCount()
+        if gun:haveChamber() and gun:isRoundChambered() then c = c + 1 end
+        return c
+    end)
+    if ok and type(n) == 'number' then return n end
+    return nil
+end
+Skills.rounds = rounds
+
+local function roundsText(n)
+    if n == nil then return '?' end
+    return tostring(n)
+end
+
+-- How long after asking for a shot to wait for the game to fire it before saying it did not.
+local FIGHT_SHOT_CHECK_MS = 1500
+
+--- A shot asked for (AttemptAttack) that the game has not fired: after FIGHT_SHOT_CHECK_MS
+--- (or at once with `force`), log that it did not go off and what the player was doing.
+local function checkPendingShot(run, player, now, force)
+    local p = run.pendingShot
+    if not p then return end
+    if run.shots > p.shotsBefore then run.pendingShot = nil; return end
+    if not force and now - p.at < FIGHT_SHOT_CHECK_MS then return end
+    run.pendingShot = nil
+    local function flag(f)
+        local ok, v = pcall(f)
+        if not ok then return '?' end
+        return tostring(v)
+    end
+    log(string.format('fight: try %d did not fire (attackStarted=%s, attacking=%s, aiming=%s, shove=%s, '
+        .. 'canShoot=%s, rounds %s)', p.try,
+        flag(function() return player:isAttackStarted() end),
+        flag(function() return player:isAttacking() end),
+        flag(function() return player:isAiming() end),
+        flag(function() return player:isDoShove() end),
+        flag(function() return ISReloadWeaponAction.canShoot(player, run.gun) end),
+        roundsText(rounds(run.gun))))
+end
+
+--- Why the game would not take an attack now, or nil when it would. The same checks the game
+--- makes before an attack button press becomes an attack: IsoPlayer's input loop (CanAttack,
+--- getRecoilDelay and getMeleeDelay at 0) and CombatManager.pressedAttack (not already
+--- attacking, isWeaponReady). A check the game does not have is passed.
+local function attackBlocker(player)
+    local function is(f)
+        local ok, v = pcall(f)
+        if not ok then return nil end
+        return v
+    end
+    if is(function() return player:isAttackStarted() end) == true then return 'an attack is still going on' end
+    if is(function() return player:CanAttack() end) == false then return 'the game says the player cannot attack yet' end
+    local recoil = is(function() return player:getRecoilDelay() end)
+    if type(recoil) == 'number' and recoil > 0 then return 'recoil' end
+    local melee = is(function() return player:getMeleeDelay() end)
+    if type(melee) == 'number' and melee > 0 then return 'shove delay' end
+    if is(function() return player:isWeaponReady() end) == false then return 'the gun is not ready in hand' end
+    return nil
+end
+Skills.attackBlocker = attackBlocker
+
+--- The gun's minimum range: a target closer than this is shoved, not shot. nil if unreadable.
+local function gunMinRange(gun)
+    local ok, r = pcall(function() return gun:getMinRange() end)
+    if ok and type(r) == 'number' then return r end
+    return nil
+end
+
+--- Attack the way the attack button does: IsoLivingCharacter.AttemptAttack works out the attack
+--- (CombatManager.calculateAttackVars: shove when the target is too close), then calls the
+--- game's attack hook (ISReloadWeaponAction.attackHook), which plays the shot only for a shot.
+local function attemptAttack(run, player)
+    local ok, err = pcall(function() player:AttemptAttack(0) end)
+    if not ok and not run.shotErrorLogged then
+        run.shotErrorLogged = true
+        log('fight: attack failed: ' .. tostring(err))
+    end
+end
+
+function FIRE.begin(run, player, gun)
+    run.gun, run.aimSince, run.lastShotMs, run.reloads = gun, nil, nil, 0
+    run.tries, run.shots, run.hits = run.tries or 0, run.shots or 0, run.hits or 0
+    run.roundsAtStart = rounds(gun)
+    log('fight: ' .. gun:getDisplayName() .. ' holds ' .. roundsText(run.roundsAtStart) .. ' rounds')
+    if player:getPrimaryHandItem() ~= gun then equip(run, player, gun) end
+end
+
+function FIRE.update(run, player, now, nearest)
+    local gun = run.gun
+    checkPendingShot(run, player, now, false)
+    -- A walk left from going after a zombie on the ground (GROUND) would hold up the gun.
+    if queued(run.walk) then ISTimedActionQueue.clear(player) end
+    run.walk, run.walkTo = nil, nil
+    if player:getPrimaryHandItem() ~= gun then
+        -- Put away for a zombie on the ground (GROUND): take it out again, twice at most in a row.
+        run.gunEquips = (run.gunEquips or 0) + 1
+        if run.gunEquips > FIGHT_MAX_EQUIPS then return 'next', 'could not get the gun in hand' end
+        equip(run, player, gun)
+        return nil
+    end
+    run.gunEquips = 0
+    if busy(player) then
+        -- Reloading or racking: those actions want the gun lowered.
+        if run.aimSince then stopAiming(run, player) end
+        return nil
+    end
+    if player:isAttacking() then return nil end
+    -- A pump or bolt gun gets its rack from the game once the shot ends (OnPlayerAttackFinished):
+    -- give that a moment to be queued instead of racking twice.
+    if run.lastShotMs and now - run.lastShotMs < FIGHT_AFTER_SHOT_MS then return nil end
+    local state = safeGunState(player, gun)
+    if state == 'rack' or state == 'reload' then
+        -- tsk_15: a rack asked for while the shot animation still played was gone the next tick,
+        -- four times in four ticks, and the gun (8 rounds, likely jammed) was given up. Lower the
+        -- gun, wait for the shot to end, and ask for the same thing again only after
+        -- FIGHT_RELOAD_RETRY_MS, so four tries take seconds, not ticks.
+        stopAiming(run, player)
+        local stillAiming = false
+        pcall(function() stillAiming = player:isAiming() == true end)
+        if stillAiming then
+            run.lowerSince = run.lowerSince or now
+            if now - run.lowerSince < FIGHT_RELOAD_RETRY_MS then return nil end
+        end
+        run.lowerSince = nil
+        if run.lastGunFix and run.lastGunFix.state == state and now - run.lastGunFix.ms < FIGHT_RELOAD_RETRY_MS then
+            return nil
+        end
+        if run.reloads >= FIGHT_MAX_RELOADS then
+            return 'next', 'the gun still cannot fire after reloading'
+        end
+        run.reloads = run.reloads + 1
+        run.lastGunFix = { state = state, ms = now }
+        if state == 'rack' then
+            log('fight: racking ' .. gun:getDisplayName())
+            ISTimedActionQueue.add(ISRackFirearm:new(player, gun))
+        else
+            log('fight: reloading ' .. gun:getDisplayName())
+            ISReloadWeaponAction.BeginAutomaticReload(player, gun)
+            if not busy(player) then return 'next', 'the gun could not be reloaded' end
+        end
+        return nil
+    end
+    if state ~= 'ready' then return 'next', 'the gun is out of ammo' end
+
+    player:faceThisObject(nearest.zombie)
+    player:setIsAiming(true)
+    if not run.aimSince then
+        run.aimSince = now
+        log(string.format('fight: aiming %s at a zombie %.1f tiles away', gun:getDisplayName(), nearest.dist))
+    end
+    -- Shots fly at standing height and miss a zombie on the ground (tsk_12: 16 shots, no hit).
+    -- Only zombies on the ground are left: hold fire until one stands or a standing one comes.
+    if nearest.down then
+        if run.holdingFire ~= nearest.zombie then
+            run.holdingFire = nearest.zombie
+            log(string.format('fight: holding fire: the zombie %.1f tiles away is on the ground', nearest.dist))
+        end
+        return nil
+    end
+    run.holdingFire = nil
+    -- The gun's pitch is set from the mouse reticle when the person aims (IsoPlayer.setAngleFromAim:
+    -- setTargetVerticalAimAngle); fight never moves the mouse, so the pitch was whatever the mouse
+    -- last gave. A standing zombie is at the gun's height: aim level.
+    pcall(function() player:setTargetVerticalAimAngle(0) end)
+    local range = Skills.FIGHT_RANGE
+    local ok, r = pcall(function() return gun:getMaxRange(player) end)
+    if ok and r then range = r end
+    if nearest.dist > range then return nil end
+    if now - run.aimSince < FIGHT_AIM_MS then return nil end
+    if run.lastShotMs and now - run.lastShotMs < FIGHT_SHOT_MS then return nil end
+    if not ballisticsReady(player) then
+        if now - run.aimSince >= FIGHT_BALLISTICS_WAIT_MS then
+            return 'next', 'cannot shoot: player has no ballistics controller'
+        end
+        if not run.ballisticsWaitLogged then
+            run.ballisticsWaitLogged = true
+            log('fight: waiting for the ballistics controller before shooting')
+        end
+        return nil
+    end
+    run.ballisticsWaitLogged = nil
+    -- The game only takes the attack button when the player can attack right now (IsoPlayer's
+    -- input loop: CanAttack, no recoil or melee delay; CombatManager.pressedAttack: the gun
+    -- model ready). Asking any other time played the shot's sound with no shot (tsk_11).
+    local notYet = attackBlocker(player)
+    if notYet then
+        if run.waitingFor ~= notYet then
+            run.waitingFor = notYet
+            log('fight: waiting to shoot: ' .. notYet)
+        end
+        return nil
+    end
+    run.waitingFor = nil
+    -- A person holds aim until the reticle closes: wait for the gun to point at the zombie and the
+    -- aiming delay to run out, FIGHT_SETTLE_MAX_MS at most, then shoot anyway.
+    local unsettled = aimNotSettled(player, nearest)
+    if unsettled then
+        run.settleSince = run.settleSince or now
+        if now - run.settleSince < FIGHT_SETTLE_MAX_MS then
+            if not run.settleLogged then
+                run.settleLogged = true
+                log('fight: holding aim: ' .. unsettled)
+            end
+            return nil
+        end
+        log(string.format('fight: shooting after %.1f s of aim: %s', (now - run.settleSince) / 1000, unsettled))
+    end
+    run.settleSince, run.settleLogged = nil, nil
+    run.lastShotMs = now
+    run.reloads, run.lastGunFix = 0, nil
+    -- A try still unanswered is reported before the next one starts.
+    checkPendingShot(run, player, now, true)
+    player:faceThisObject(nearest.zombie)
+    run.tries = run.tries + 1
+    run.target = nearest.zombie
+    local minRange = gunMinRange(gun)
+    if minRange and nearest.dist < minRange then
+        -- CombatManager.calculateAttackVars turns an attack on a target this close into a shove.
+        log(string.format('fight: try %d: zombie %.1f tiles away is inside %s\'s %.2f-tile minimum range: '
+            .. 'the game shoves it instead of shooting', run.tries, nearest.dist, gun:getDisplayName(), minRange))
+    else
+        run.pendingShot = { at = now, try = run.tries, shotsBefore = run.shots }
+        log(string.format('fight: try %d: firing %s at a zombie %.1f tiles away, %s, %s rounds%s',
+            run.tries, gun:getDisplayName(), nearest.dist, aimText(aimError(player, nearest.zombie)),
+            roundsText(rounds(gun)), gunAimText(player, nearest.zombie)))
+    end
+    pcall(function() player:setDoShove(false) end)   -- a stomp's shove flag must not turn this into a shove
+    attemptAttack(run, player)
+end
+
+-- melee -------------------------------------------------------------------------------------
+
+local MELEE = {}
+WEAPONS.melee = MELEE
+
+local function bestMelee(player)
+    local items = player:getInventory():getAllEvalRecurse(function(item)
+        local ok, yes = pcall(isMeleeWeapon, item)
+        return ok and yes
+    end)
+    local best, bestScore = nil, -1
+    for i = 0, items:size() - 1 do
+        local item = items:get(i)
+        local ok, score = pcall(weaponScore, item)
+        if ok and score > bestScore then best, bestScore = item, score end
+    end
+    return best, bestScore
+end
+
+--- The melee weapon to use: the best one carried, or the one in hand when it is as good.
+function MELEE.pick(player)
+    local best, bestScore = bestMelee(player)
+    local held = player:getPrimaryHandItem()
+    if held and isMeleeWeapon(held) and weaponScore(held) >= bestScore then return held end
+    if best then return best end
+    return nil, 'no melee weapon'
+end
+
+function MELEE.begin(run, player, item)
+    run.lastSwingMs = nil
+    run.walk, run.walkTo = nil, nil
+    stopAiming(run, player)
+    if player:getPrimaryHandItem() ~= item then equip(run, player, item) end
+end
+
+--- Can the player walk to an exact point, not just a square (ISPathFindAction.pathToLocationF)?
+local function canWalkToPoint()
+    return ISPathFindAction ~= nil and ISPathFindAction.pathToLocationF ~= nil
+end
+
+local FIGHT_REWALK_EXACT = 0.3   -- re-path a walk to an exact point when the zombie moved this far
+
+--- Walk toward the zombie with the game's own walk action: to its square, or with `exact` to
+-- the point it lies on (needed to get within a stomp's reach). A walk still going on is kept
+-- unless the zombie has moved from where it was headed; then it is re-pathed.
+local function walkToward(run, player, nearest, now, exact)
+    local z = nearest.zombie
+    local zx, zy = z:getX(), z:getY()
+    exact = exact and canWalkToPoint()
+    if queued(run.walk) and run.walkTo then
+        local dx, dy = zx - run.walkTo.x, zy - run.walkTo.y
+        local keep = exact and FIGHT_REWALK_EXACT or FIGHT_REWALK_DIST
+        if dx * dx + dy * dy < keep * keep then return end
+        ISTimedActionQueue.clear(player)
+    end
+    local sq = getCell():getGridSquare(math.floor(zx), math.floor(zy), math.floor(z:getZ()))
+    if not sq then return end
+    -- A walk is a timed action with stopOnAim (ISBaseTimedAction): the game drops it at once while
+    -- the player aims. A stomp or swing leaves the player aiming, so every walk after the first
+    -- stomp was dropped the moment it was asked for and the player stood still (tsk_15).
+    stopAiming(run, player)
+    if exact then
+        run.walk = ISPathFindAction:pathToLocationF(player, zx, zy, z:getZ())
+    else
+        run.walk = ISWalkToTimedAction:new(player, sq)
+    end
+    run.walkTo = { x = zx, y = zy }
+    ISTimedActionQueue.add(run.walk)
+    -- While the swing or stomp animation still plays the game keeps dropping it: it is asked
+    -- again every tick, and logged again only for a new spot or after FIGHT_WALK_LOG_MS.
+    local last = run.walkLog
+    local key = math.floor(zx) .. ',' .. math.floor(zy)
+    if not last or last.key ~= key or now - last.ms >= FIGHT_WALK_LOG_MS then
+        run.walkLog = { key = key, ms = now }
+        log(string.format('fight: walking up to a zombie %.1f tiles away', nearest.dist))
+    end
+end
+
+local function stopWalking(run, player)
+    if queued(run.walk) then ISTimedActionQueue.clear(player) end
+    run.walk, run.walkTo = nil, nil
+end
+
+function MELEE.update(run, player, now, nearest)
+    local weapon = player:getPrimaryHandItem()
+    -- DoAttack with a gun in hand takes the firearm path (tsk_4): never swing one.
+    if weapon and isRangedWeapon(weapon) then return 'next', 'cannot swing: a gun is in hand' end
+    local range = 1.0
+    if weapon and instanceof(weapon, 'HandWeapon') then
+        local ok, r = pcall(function() return weapon:getMaxRange(player) end)
+        if ok and r then range = r end
+    end
+    if nearest.dist > range + 0.3 then
+        walkToward(run, player, nearest, now)   -- out of reach: walk up to it rather than swing at air
+        return nil
+    end
+    stopWalking(run, player)
+    player:faceThisObject(nearest.zombie)
+    if (not run.lastSwingMs or now - run.lastSwingMs >= FIGHT_SWING_MS)
+        and not player:isAttacking() then
+        run.lastSwingMs = now
+        if not ballisticsReady(player) then
+            return 'next', 'cannot swing: player has no ballistics controller'
+        end
+        local name = weapon and weapon:getDisplayName() or 'bare hands'
+        local minRange = weapon and gunMinRange(weapon) or nil
+        if minRange and not nearest.down and nearest.dist < minRange then
+            log(string.format('fight: zombie %.1f tiles away is inside %s\'s %.2f-tile minimum range: '
+                .. 'the game shoves it', nearest.dist, name, minRange))
+        else
+            log(string.format('fight: swinging %s at a zombie %.1f tiles away', name, nearest.dist))
+        end
+        -- The attack button's call (IsoLivingCharacter.AttemptAttack): the game works out the
+        -- attack first (CombatManager.calculateAttackVars shoves a standing zombie inside the
+        -- weapon's minimum range), then its attack hook swings (ISReloadWeaponAction.attackHook).
+        local ok, err = pcall(function()
+            player:setIsAiming(true)
+            player:setDoShove(false)
+            player:AttemptAttack(0)
+        end)
+        if not ok and not run.swingErrorLogged then
+            run.swingErrorLogged = true
+            log('fight: attack failed: ' .. tostring(err))
+        end
+    end
+end
+
+-- a zombie on the ground ---------------------------------------------------------------------
+
+--- Crawling and helpless zombies are hit with the best melee weapon carried, or stomped when
+--- there is none: never shot (tsk_13). The gun goes back in hand for the next standing zombie.
+
+local function stomp(run, player, now, nearest)
+    local z = nearest.zombie
+    local zsq = math.floor(z:getX()) .. ',' .. math.floor(z:getY())
+    local psq = math.floor(player:getX()) .. ',' .. math.floor(player:getY())
+    -- The foot reaches under 0.6 tiles: walk to the point the zombie lies on. Without a walk to a
+    -- point, a walk to its square is all there is, and on its square that walk goes nowhere.
+    if nearest.dist > FIGHT_STOMP_REACH and (canWalkToPoint() or zsq ~= psq) then
+        walkToward(run, player, nearest, now, true)
+        return nil
+    end
+    stopWalking(run, player)
+    player:faceThisObject(z)
+    if (run.lastSwingMs and now - run.lastSwingMs < FIGHT_SWING_MS) or player:isAttacking() then return nil end
+    run.lastSwingMs = now
+    if not ballisticsReady(player) then return 'next', 'cannot stomp: player has no ballistics controller' end
+    log(string.format('fight: stomping a zombie on the ground %.1f tiles away', nearest.dist))
+    run.stomps = (run.stomps or 0) + 1
+    -- The shove button's call (IsoPlayer: setDoShove, then AttemptAttack): on a zombie on the
+    -- ground that near, CombatManager.calculateAttackVars aims at the floor, and a shove at the
+    -- floor is a stomp.
+    local ok, err = pcall(function()
+        player:setIsAiming(true)
+        player:setDoShove(true)
+        player:AttemptAttack(0)
+    end)
+    if not ok and not run.stompErrorLogged then
+        run.stompErrorLogged = true
+        log('fight: stomp failed: ' .. tostring(err))
+    end
+    return nil
+end
+
+function GROUND.update(run, player, now, nearest)
+    local okPick, weapon = pcall(MELEE.pick, player)
+    if not okPick then weapon = nil end
+    if not weapon then return stomp(run, player, now, nearest) end
+    if player:getPrimaryHandItem() ~= weapon then
+        stopWalking(run, player)
+        stopAiming(run, player)
+        equip(run, player, weapon)
+        return nil
+    end
+    return MELEE.update(run, player, now, nearest)
+end
+
+-- the skill ---------------------------------------------------------------------------------
+
+--- Take the first kind in WEAPON_ORDER, from position `from` on, that has a usable weapon.
+--- Returns true, or false with the reasons each kind gave.
+local function useKindFrom(run, player, from)
+    for i = from, #Skills.WEAPON_ORDER do
+        local kind = Skills.WEAPON_ORDER[i]
+        local impl = WEAPONS[kind]
+        if impl then
+            local ok, item, why = pcall(impl.pick, player)
+            if ok and item then
+                run.kind, run.kindIndex = kind, i
+                run.equip = nil
+                impl.begin(run, player, item)
+                log('fight: using ' .. kind .. ' ' .. item:getDisplayName())
+                return true
+            end
+            local whyNot = kind .. ': ' .. tostring(ok and why or item)
+            run.whyNot[#run.whyNot + 1] = whyNot
+            log('fight: skipping ' .. whyNot)
+        end
+    end
+    return false
+end
+
+function fight.start(run, player)
+    run.whyNot = {}
+    run.tries, run.shots, run.hits = 0, 0, 0
+    Skills.fightRun = run
+    holdCamera()
+    if not useKindFrom(run, player, 1) then
+        return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
+    end
+end
+
+function fight.update(run, player, now)
+    if queued(run.equip) then return nil end
+    -- Only zombies the player can see and walk to: never one behind a wall, door or window (tsk_11).
+    local near, nearest, hidden = zombiesNear(player, Skills.FIGHT_RANGE), nil, 0
+    for _, zed in ipairs(near) do
+        if canSeeAndReach(player, zed.zombie) then nearest = zed; break end
+        hidden = hidden + 1
+    end
+    if hidden ~= (run.hidden or 0) then
+        run.hidden = hidden
+        if hidden > 0 then
+            log(string.format('fight: passing over %d nearer zombie%s behind a wall, door or window',
+                hidden, hidden == 1 and '' or 's'))
+        end
+    end
+    -- Zombies that can bite come first in `near`: say when one is taken over nearer helpless ones.
+    local helplessNearer = 0
+    if nearest and nearest.kind ~= 'helpless' then
+        for _, zed in ipairs(near) do
+            if zed.kind == 'helpless' and zed.dist < nearest.dist then helplessNearer = helplessNearer + 1 end
+        end
+    end
+    if helplessNearer ~= (run.helplessNearer or 0) then
+        run.helplessNearer = helplessNearer
+        if helplessNearer > 0 then
+            log(string.format('fight: taking the %s zombie %.1f tiles away over %d nearer helpless on the ground',
+                nearest.kind == 'crawler' and 'crawling' or 'standing', nearest.dist, helplessNearer))
+        end
+    end
+    if not nearest then
+        if #near > 0 then
+            return 'done', string.format('no zombie within %d that the player can see and reach (%d behind a wall, door or window)',
+                Skills.FIGHT_RANGE, #near)
+        end
+        return 'done', 'no zombie within ' .. Skills.FIGHT_RANGE
+    end
+    if nearest.kind ~= run.targetKind then
+        run.targetKind = nearest.kind
+        if nearest.kind == 'crawler' then
+            log(string.format('fight: target is a zombie crawling on the ground %.1f tiles away', nearest.dist))
+        elseif nearest.kind == 'helpless' then
+            log(string.format('fight: finishing off a helpless zombie on the ground %.1f tiles away', nearest.dist))
+        end
+    end
+    -- Shots miss zombies on the ground (tsk_12): those get a melee weapon, or the foot.
+    local impl = nearest.down and GROUND or WEAPONS[run.kind]
+    local status, why = impl.update(run, player, now, nearest)
+    if status ~= 'next' then return nil end
+    log('fight: ' .. run.kind .. ' cannot go on: ' .. tostring(why))
+    run.whyNot = { run.kind .. ': ' .. tostring(why) }
+    if useKindFrom(run, player, run.kindIndex + 1) then return nil end
+    return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
+end
+
+function fight.stop(run, player)
+    pcall(function() player:setIsAiming(false) end)
+    releaseCamera(player, run.endMs or 0)
+    if Skills.fightRun == run then Skills.fightRun = nil end
+    if run.gun then
+        pcall(checkPendingShot, run, player, 0, true)
+        log(string.format('fight: summary: %d tries, %d shots went off, %d hits, rounds %s -> %s',
+            run.tries or 0, run.shots or 0, run.hits or 0,
+            roundsText(run.roundsAtStart), roundsText(rounds(run.gun))))
+    end
+end
+
+-- The game fires OnWeaponSwingHitPoint when a shot really goes off (ISReloadWeaponAction.onShoot
+-- takes the round on the same event; it is added before this file loads, so the count read
+-- here is after the shot) and OnHitZombie for each zombie a weapon hits.
+local function onShotFired(player, weapon)
+    local run = Skills.fightRun
+    if not run or run.status ~= 'running' or not run.gun then return end
+    if player ~= getPlayer() or not weapon or not isFirearm(weapon) then return end
+    run.shots = run.shots + 1
+    local try = run.pendingShot and run.pendingShot.try or run.tries
+    run.pendingShot = nil
+    local deg = run.target and aimError(player, run.target) or nil
+    log(string.format('fight: try %d went off: shot %d, %s, %s rounds left',
+        try, run.shots, aimText(deg), roundsText(rounds(weapon))))
+end
+Skills.onShotFired = onShotFired
+
+local function onHitZombie(zombie, wielder, bodyPart, weapon)
+    local run = Skills.fightRun
+    if not run or run.status ~= 'running' or wielder ~= getPlayer() then return end
+    run.hits = (run.hits or 0) + 1
+    local dead = false
+    pcall(function() dead = zombie:isDead() or zombie:getHealth() <= 0 end)
+    log(string.format('fight: hit a zombie with %s (hit %d%s)',
+        weapon and weapon:getDisplayName() or 'bare hands', run.hits, dead and ', it is down' or ''))
+end
+Skills.onHitZombie = onHitZombie
+
+-- IsoGameCharacter.Hit fires OnWeaponHitCharacter for every weapon hit, shots included: 16 shots
+-- in console.txt (tsk_12) gave no OnHitZombie line, so a shot that hits is logged from here.
+local function onWeaponHitCharacter(wielder, target, weapon)
+    local run = Skills.fightRun
+    if not run or run.status ~= 'running' or wielder ~= getPlayer() then return end
+    if not weapon or not isFirearm(weapon) then return end
+    local ok, zombie = pcall(function() return instanceof(target, 'IsoZombie') end)
+    if not (ok and zombie) then return end
+    run.shotHits = (run.shotHits or 0) + 1
+    log(string.format('fight: shot hit a zombie (%s, shot hit %d)',
+        isDown(target) and 'on the ground' or 'standing', run.shotHits))
+end
+Skills.onWeaponHitCharacter = onWeaponHitCharacter
+
+if Events then
+    if Events.OnWeaponSwingHitPoint then Events.OnWeaponSwingHitPoint.Add(onShotFired) end
+    if Events.OnHitZombie then Events.OnHitZombie.Add(onHitZombie) end
+    if Events.OnWeaponHitCharacter then Events.OnWeaponHitCharacter.Add(onWeaponHitCharacter) end
+end
+
+----------------------------------------------------------------------------------------------
+-- loot: walk to the nearest container not looted yet, take food, drinks and weapons.
+-- Ends: one container searched, or 30 s. Searched containers go into State.lootedContainers.
+
+local loot = {}
+
+local function isWanted(item)
+    if State.isFood(item) or State.isDrink(item) then return true end
+    local ok, yes = pcall(isMeleeWeapon, item)
+    return ok and yes
+end
+
+function loot.start(run, player)
+    local candidates = State.findContainers(player)
+    local tried = 0
+    for i = 1, #candidates do
+        local c = candidates[i]
+        if not Skills.unreachable[c.key] then
+            tried = tried + 1
+            if tried > LOOT_MAX_CANDIDATES then break end
+            if c.square:DistToProper(player:getCurrentSquare()) < 2 then
+                run.target = c
+                return nil
+            end
+            local adjacent = AdjacentFreeTileFinder.Find(c.square, player)
+            if adjacent then
+                run.target = c
+                run.walk = ISWalkToTimedAction:new(player, adjacent)
+                ISTimedActionQueue.add(run.walk)
+                return nil
+            end
+            Skills.unreachable[c.key] = true
+        end
+    end
+    return 'failed', 'no reachable container within 8 tiles'
+end
+
+local function takeItems(run, player)
+    local container = run.target.container
+    if not container:isExplored() then
+        -- What the inventory window does when a container is opened for the first time.
+        ItemPicker.fillContainer(container, player)
+        container:setExplored(true)
+    end
+    local inv = player:getInventory()
+    local items = container:getItems()
+    local wanted = {}
+    for i = 0, items:size() - 1 do
+        local item = items:get(i)
+        if isWanted(item) then wanted[#wanted + 1] = item end
+    end
+    run.transfers = {}
+    for _, item in ipairs(wanted) do
+        if inv:hasRoomFor(player, item) then
+            local action = ISInventoryTransferUtil.newInventoryTransferAction(player, item, container, inv)
+            ISTimedActionQueue.add(action)
+            run.transfers[#run.transfers + 1] = action
+        end
+    end
+    return #run.transfers
+end
+
+function loot.update(run, player)
+    local c = run.target
+    if run.phase == nil then
+        if queued(run.walk) then return nil end
+        if c.square:DistToProper(player:getCurrentSquare()) >= 2 then
+            Skills.unreachable[c.key] = true
+            return 'failed', 'could not reach the container'
+        end
+        run.phase = 'taking'
+        if takeItems(run, player) == 0 then
+            State.lootedContainers[c.key] = true
+            return 'done', 'nothing useful in the container'
+        end
+        return nil
+    end
+    for _, action in ipairs(run.transfers) do
+        if queued(action) then return nil end
+    end
+    State.lootedContainers[c.key] = true
+    return 'done', 'took ' .. #run.transfers .. ' item(s)'
+end
+
+----------------------------------------------------------------------------------------------
+-- eat: drink when thirsty, otherwise eat the food that lowers hunger most.
+-- Ends: the action finishes, or fails when there is nothing to eat or drink.
+
+local eat = {}
+
+local function isGoodFood(item)
+    if not State.isFood(item) then return false end
+    local ok, good = pcall(function()
+        if item:isRotten() or item:isFrozen() then return false end
+        if item:isbDangerousUncooked() and not item:isCooked() then return false end
+        if item:getRequireInHandOrInventory() then return false end -- needs a can opener and so on
+        return true
+    end)
+    return ok and good
+end
+
+local function bestFood(player)
+    local items = player:getInventory():getAllEvalRecurse(isGoodFood)
+    local best = nil
+    for i = 0, items:size() - 1 do
+        local item = items:get(i)
+        if not best or item:getHungChange() < best:getHungChange() then best = item end
+    end
+    return best
+end
+
+local function drinkAction(player, item, thirst)
+    if item:IsFood() then
+        return ISEatFoodAction:new(player, item, 1)
+    end
+    -- Same amounts as double-clicking the item in the inventory (ISInventoryPane).
+    local fc = item:getFluidContainer()
+    local percent = 1
+    local fluid = fc:getPrimaryFluid()
+    if not (fluid and fluid:isCategory(FluidCategory.Beverage)) then
+        local amount = fc:getFluidAmount()
+        percent = math.max(0.1, math.min(thirst * 2, amount) / amount)
+    end
+    return ISDrinkFluidAction:new(player, item, percent)
+end
+
+function eat.start(run, player)
+    local hunger, thirst = State.needs(player)
+    local drink = player:getInventory():getFirstEvalRecurse(State.isDrink)
+    local food = bestFood(player)
+    local item, kind
+    if drink and (thirst >= hunger or not food) then
+        item, kind = drink, 'drink'
+    elseif food then
+        item, kind = food, 'eat'
+    else
+        return 'failed', 'nothing to eat or drink'
+    end
+    transferIfNeeded(player, item)
+    if kind == 'drink' then
+        run.action = drinkAction(player, item, thirst)
+    else
+        run.action = ISEatFoodAction:new(player, item, 1)
+    end
+    ISTimedActionQueue.add(run.action)
+    run.kind = kind
+    log('eat: ' .. kind .. ' ' .. item:getDisplayName())
+end
+
+function eat.update(run)
+    if queued(run.action) then
+        if run.action:isStarted() then run.started = true end
+        return nil
+    end
+    if run.started then
+        return 'done', run.kind .. ' finished'
+    end
+    -- Dropped from the queue before it began, e.g. too full to eat (ISEatFoodAction:isValidStart).
+    return 'failed', run.kind .. ' did not start'
+end
+
+----------------------------------------------------------------------------------------------
+-- wait: do nothing until the next command.
+
+local wait = {}
+function wait.start() end
+function wait.update() return nil end
+
+----------------------------------------------------------------------------------------------
+
+local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, wait = wait }
+
+local function finish(run, player, now, status, reason)
+    run.status = status
+    run.reason = reason
+    run.endMs = now
+    local impl = IMPL[run.name]
+    if impl.stop then pcall(impl.stop, run, player) end
+    -- Leave nothing of this skill running (a timed-out walk, transfers still queued).
+    if run.name ~= 'wait' then pcall(ISTimedActionQueue.clear, player) end
+    log('skill ' .. run.name .. ' ' .. status .. ' after ' .. math.floor((now - run.startMs) / 1000)
+        .. ' s: ' .. tostring(reason))
+end
+
+--- Start a skill. Returns the run; it may already be done or failed.
+function Skills.start(name, player, now, seq)
+    local run = { name = name, status = 'running', startMs = now, seq = seq }
+    log('skill ' .. name .. ' started (seq ' .. tostring(seq) .. ')')
+    local ok, status, reason = pcall(IMPL[name].start, run, player, now)
+    if not ok then
+        finish(run, player, now, 'failed', 'error: ' .. tostring(status))
+    elseif status then
+        finish(run, player, now, status, reason)
+    end
+    return run
+end
+
+--- Move a running skill on: check its end conditions and timeout.
+function Skills.update(run, player, now)
+    settleCamera(player, now)
+    if run.status ~= 'running' then return end
+    local limit = Skills.TIMEOUT_MS[run.name]
+    if limit and now - run.startMs > limit then
+        finish(run, player, now, 'failed', 'timeout after ' .. math.floor(limit / 1000) .. ' s')
+        return
+    end
+    local ok, status, reason = pcall(IMPL[run.name].update, run, player, now)
+    if not ok then
+        finish(run, player, now, 'failed', 'error: ' .. tostring(status))
+    elseif status then
+        finish(run, player, now, status, reason)
+    end
+end
+
+--- Stop a running skill because a new command replaces it. Clears the action queue.
+function Skills.stop(run, player, now)
+    if run.status ~= 'running' then return end
+    local impl = IMPL[run.name]
+    run.endMs = now
+    if impl.stop then pcall(impl.stop, run, player) end
+    run.status = 'failed'
+    run.reason = 'interrupted'
+    pcall(ISTimedActionQueue.clear, player)
+    log('skill ' .. run.name .. ' interrupted after ' .. math.floor((now - run.startMs) / 1000) .. ' s')
+end
+
+--- The skill block for state.json.
+function Skills.report(run, now)
+    local endMs = run.endMs or now
+    return {
+        name = run.name,
+        status = run.status,
+        elapsedSec = math.floor((endMs - run.startMs) / 1000),
+    }
+end
+
+return Skills

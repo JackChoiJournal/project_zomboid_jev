@@ -1,4 +1,4 @@
 name=Jev Plays
 id=JevPlays
-description=Exports the player's state to Zomboid/Lua/JevPlays/state.json once per second for the jev-zomboid-bridge.
+description=Writes the player's state to Zomboid/Lua/JevPlays/state.json once per second and runs the skills (flee, fight, loot, eat, wait) that jev-zomboid-bridge writes to action.txt.
 versionMin=42.0

@@ -1,0 +1,1986 @@
+// Runs the mod's Lua (Action.lua, Skills.lua, Main.lua) in fengari with stand-ins for the game's
+// globals. fengari is Lua 5.3 and the game uses Kahlua (Lua 5.1); the mod sticks to what both have.
+// This checks the mod's own logic (parsing, seq handling, skill lifecycle, interrupts), not the
+// game's timed actions, which only the in-game test can check.
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+// @ts-expect-error fengari ships no types
+import fengari from 'fengari';
+
+const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
+
+const luaRoot = fileURLToPath(new URL('../../mod/JevPlays/42/media/lua/client/', import.meta.url));
+const modDir = path.join(luaRoot, 'JevPlays');
+
+// Stand-ins for the game globals the mod touches. Kept small: only what these tests reach.
+const STUBS = String.raw`
+-- Kahlua (Lua 5.1) has math.atan2; Lua 5.3 folded it into math.atan.
+math.atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+LOG = {}
+print = function(s) LOG[#LOG + 1] = tostring(s) end
+-- Game events the mod listens to: HANDLERS[name] holds what it added; FIRE_EVENT calls them.
+HANDLERS = {}
+Events = setmetatable({}, { __index = function(t, name)
+  local e = { Add = function(f) HANDLERS[name] = HANDLERS[name] or {}; table.insert(HANDLERS[name], f) end }
+  rawset(t, name, e)
+  return e
+end })
+function FIRE_EVENT(name, ...)
+  for _, f in ipairs(HANDLERS[name] or {}) do f(...) end
+end
+-- Core options: "Pan Camera While Aiming" is on, as in a default install.
+PAN_CAMERA = true
+CORE = {}
+function CORE:getOptionPanCameraWhileAiming() return PAN_CAMERA end
+function CORE:setOptionPanCameraWhileAiming(v) PAN_CAMERA = v end
+getCore = function() return CORE end
+
+local queue = {}
+CLEARED = 0
+ISTimedActionQueue = {
+  add = function(a) queue[#queue + 1] = a; return queue end,
+  hasAction = function(a)
+    for _, v in ipairs(queue) do if v == a then return true end end
+    return false
+  end,
+  clear = function() queue = {}; CLEARED = CLEARED + 1 end,
+}
+ISTimedActionQueue.getTimedActionQueue = function() return { queue = queue } end
+function QUEUE() return queue end
+function FINISH_QUEUE() queue = {} end
+-- Every queued action runs to its end (perform), then the queue is empty.
+function RUN_QUEUE()
+  local q = queue
+  queue = {}
+  for _, a in ipairs(q) do if a.perform then a:perform() end end
+end
+
+function LIST(t)
+  return { size = function() return #t end, get = function(_, i) return t[i + 1] end }
+end
+
+ZOMBIES = {}
+function ZOMBIE(x, y)
+  local z = { x = x, y = y }
+  function z:getX() return self.x end
+  function z:getY() return self.y end
+  function z:getZ() return 0 end
+  -- z.dead: dead; z.down: lying on the ground (IsoGameCharacter.isOnFloor).
+  function z:isDead() return self.dead == true end
+  function z:isOnFloor() return self.down == true or self.crawling == true end
+  -- z.crawling: a crawler, on the ground and still coming (IsoZombie.isCrawling).
+  function z:isCrawling() return self.crawling == true end
+  ZOMBIES[#ZOMBIES + 1] = z
+  return z
+end
+function SQUARE(x, y)
+  local s = { x = x, y = y }
+  function s:getX() return self.x end
+  function s:getY() return self.y end
+  function s:isFree() return true end
+  function s:isWaterSquare() return false end
+  function s:getObjects() return LIST({}) end
+  return s
+end
+getCell = function()
+  return {
+    getZombieList = function() return LIST(ZOMBIES) end,
+    getGridSquare = function(_, x, y) return SQUARE(x, y) end,
+  }
+end
+ISWalkToTimedAction = {
+  new = function(self, player, sq) return { __class = 'ISWalkToTimedAction', target = sq } end,
+}
+instanceof = function(o, cls) return type(o) == 'table' and o.__class == cls end
+CharacterStat = { HUNGER = {}, THIRST = {} }
+
+PLAYER = { x = 100.5, y = 100.5, swings = 0 }
+function PLAYER:getX() return self.x end
+function PLAYER:getY() return self.y end
+function PLAYER:getZ() return 0 end
+function PLAYER:isDead() return false end
+function PLAYER:getStats()
+  return { get = function(_, e) if e == CharacterStat.HUNGER then return 0.5 end return 0.1 end }
+end
+-- INV: the items the player carries (bags included); LOOSE: loose rounds of any gun's ammo.
+INV = {}
+LOOSE = 0
+function PLAYER:getInventory()
+  return {
+    getFirstEvalRecurse = function() return nil end,
+    getAllEvalRecurse = function(_, f)
+      local out = {}
+      for _, item in ipairs(INV) do if f(item) then out[#out + 1] = item end end
+      return LIST(out)
+    end,
+    getItemCountRecurse = function() return LOOSE end,
+  }
+end
+function PLAYER:faceThisObject(z)
+  self.faced = z
+  self.fwd = { x = z:getX() - self.x, y = z:getY() - self.y }
+end
+-- Where the player faces; FACE_MOUSE stands for the game turning the player toward the mouse.
+function PLAYER:getForwardDirection()
+  local f = FACE_MOUSE or self.fwd or { x = 1, y = 0 }
+  return { getX = function() return f.x end, getY = function() return f.y end }
+end
+-- A melee weapon in hand by default (fight fails without one).
+KNIFE = { __class = 'HandWeapon' }
+function KNIFE:isRanged() return false end
+function KNIFE:isAimedFirearm() return false end
+function KNIFE:isBroken() return false end
+function KNIFE:getConditionMax() return 10 end
+function KNIFE:getCondition() return 10 end
+function KNIFE:getMaxDamage() return 1 end
+function KNIFE:getMaxRange() return 1.0 end
+function KNIFE:getDisplayName() return 'Knife' end
+function KNIFE:isTwoHandWeapon() return false end
+HELD = KNIFE
+function PLAYER:getPrimaryHandItem() return HELD end
+function PLAYER:isAttacking() return false end
+function PLAYER:setIsAiming(v) self.aiming = v end
+-- SWINGING = true: the swing animation still plays. The game's isAiming() is then true whatever
+-- setIsAiming said (IsoGameCharacter.isAiming reads isPerformingHostileAnimation).
+SWINGING = false
+function PLAYER:isAiming() return SWINGING or self.aiming == true end
+function PLAYER:DoAttack() self.swings = self.swings + 1 end
+-- The game's attack button (IsoLivingCharacter.AttemptAttack), reduced: with a gun in hand a
+-- target closer than the gun's minimum range is shoved (no attack hook, so no shot or its
+-- sound); otherwise the attack hook runs. SHOVES counts the shoves.
+SHOVES = 0
+-- The shove button sets doShove before AttemptAttack; a shove at a zombie on the ground is a
+-- stomp. STOMPS counts shoves asked for while a zombie on the ground is nearer than 0.6 tiles.
+STOMPS = 0
+function PLAYER:setDoShove(v) self.doShove = v end
+function PLAYER:isDoShove() return self.doShove == true end
+function PLAYER:AttemptAttack(c)
+  local w = HELD
+  if self.doShove then
+    SHOVES = SHOVES + 1
+    for _, z in ipairs(ZOMBIES) do
+      if z.down and math.sqrt((z.x - self.x) ^ 2 + (z.y - self.y) ^ 2) < 0.6 then STOMPS = STOMPS + 1; break end
+    end
+    if w then return self:DoAttack(c) end
+    return false
+  end
+  if w and w.isRanged and w:isRanged() then
+    local near = nil
+    for _, z in ipairs(ZOMBIES) do
+      local d = math.sqrt((z.x - self.x) ^ 2 + (z.y - self.y) ^ 2)
+      if not near or d < near then near = d end
+    end
+    if near and near < w:getMinRange() then
+      SHOVES = SHOVES + 1
+      return self:DoAttack(c)
+    end
+    return ISReloadWeaponAction.attackHook(self, c, w)
+  end
+  return self:DoAttack(c)
+end
+-- NOT_READY: what attackBlocker reads, e.g. { recoil = 1 } or { ready = false }.
+NOT_READY = {}
+function PLAYER:getRecoilDelay() return NOT_READY.recoil or 0 end
+function PLAYER:isWeaponReady() return NOT_READY.ready ~= false end
+-- Line of sight and the way to a zombie. z.hidden: a wall or closed door between (cannot see it);
+-- z.walled: something in the way, e.g. a window (can see it, cannot walk to it).
+function PLAYER:CanSee(z) return not z.hidden end
+LosUtil = {
+  lineClearCollide = function(x1, y1)
+    for _, z in ipairs(ZOMBIES) do
+      if (z.hidden or z.walled) and math.floor(z.x) == x1 and math.floor(z.y) == y1 then return true end
+    end
+    return false
+  end,
+}
+-- B42: the swing needs the player's BallisticsController (tsk_4). BALLISTICS = nil means the
+-- game has none; updateBallistics makes one when BALLISTICS_ON_UPDATE is set.
+BALLISTICS = {}
+BALLISTICS_ON_UPDATE = nil
+function PLAYER:getBallisticsController() return BALLISTICS end
+function PLAYER:updateBallistics() if BALLISTICS_ON_UPDATE then BALLISTICS = BALLISTICS_ON_UPDATE end end
+function PLAYER:setRunning(v) self.running = v end
+getPlayer = function() return PLAYER end
+
+luautils = { haveToBeTransfered = function() return false end }
+ISEquipWeaponAction = {
+  new = function(self, player, item)
+    return { __class = 'ISEquipWeaponAction', item = item, perform = function(a) HELD = a.item end }
+  end,
+}
+-- A gun without a magazine (a shotgun): ammo in the tube, a round in the chamber or not.
+function GUN(o)
+  local g = { __class = 'HandWeapon', ammo = 0, max = 8, chambered = false, name = 'Shotgun' }
+  for k, v in pairs(o or {}) do g[k] = v end
+  function g:isRanged() return true end
+  function g:isAimedFirearm() return true end
+  function g:isBroken() return false end
+  function g:isJammed() return self.jammed == true end
+  function g:getMagazineType() return self.magType end
+  function g:getBestMagazine() return self.bestMag end
+  function g:isContainsClip() return self.clip == true end
+  function g:getAmmoType() return { getItemKey = function() return 'Base.ShotgunShells' end } end
+  function g:getCurrentAmmoCount() return self.ammo end
+  function g:haveChamber() return true end
+  function g:isRoundChambered() return self.chambered end
+  function g:getMaxAmmo() return self.max end
+  function g:getMaxRange() return 10 end
+  function g:getMinRange() return 0.61 end
+  function g:isTwoHandWeapon() return true end
+  function g:getDisplayName() return self.name end
+  return g
+end
+-- The game's reload code, reduced to what a gun without a magazine does.
+SHOTS = 0
+ISReloadWeaponAction = {
+  canShoot = function(_, g) return g.chambered end,
+  canRack = function(g) return not g.chambered and g.ammo > 0 end,
+  -- DUD = true: the game takes the attack but no shot goes off (seen in console.txt, tsk_7).
+  attackHook = function(p, _, g)
+    SHOTS = SHOTS + 1
+    if DUD then return end
+    g.chambered = false
+    FIRE_EVENT('OnWeaponSwingHitPoint', p, g)
+  end,
+  BeginAutomaticReload = function(_, g)
+    local n = math.min(LOOSE, g.max - g.ammo)
+    if n <= 0 then return end
+    ISTimedActionQueue.add({ __class = 'ISReloadWeaponAction',
+      perform = function() g.ammo = g.ammo + n; LOOSE = LOOSE - n end })
+  end,
+}
+ISRackFirearm = {
+  new = function(self, _, g)
+    return { __class = 'ISRackFirearm', perform = function()
+      if g.ammo > 0 then g.ammo = g.ammo - 1; g.chambered = true end
+    end }
+  end,
+}
+function BAT()
+  local bat = { __class = 'HandWeapon' }
+  function bat:isRanged() return false end
+  function bat:isAimedFirearm() return false end
+  function bat:isBroken() return false end
+  function bat:getConditionMax() return 10 end
+  function bat:getCondition() return 10 end
+  function bat:getMaxDamage() return 2 end
+  function bat:getMaxRange() return 1.2 end
+  function bat:isTwoHandWeapon() return true end
+  function bat:getDisplayName() return 'Bat' end
+  return bat
+end
+`;
+
+/** Run body with the mod on package.path and the stubs loaded; body returns a value for Json.encode. */
+function runLua(body: string): unknown {
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  const src = [
+    `package.path = ${JSON.stringify(luaRoot.replace(/\\/g, '/') + '?.lua')} .. ';' .. package.path`,
+    STUBS,
+    `local Json = require('JevPlays/Json')`,
+    `local result = (function() ${body}\nend)()`,
+    `return Json.encode(result)`,
+  ].join('\n');
+  if (lauxlib.luaL_loadstring(L, to_luastring(src)) !== lua.LUA_OK) {
+    throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
+  }
+  if (lua.lua_pcall(L, 0, 1, 0) !== lua.LUA_OK) {
+    throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
+  }
+  return JSON.parse(to_jsstring(lua.lua_tostring(L, -1)));
+}
+
+describe('mod Lua files', () => {
+  it('all compile', () => {
+    const files = readdirSync(modDir).filter((f) => f.endsWith('.lua'));
+    expect(files).toEqual(
+      expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'Scenario.lua', 'Skills.lua', 'State.lua', 'TestKit.lua']),
+    );
+    for (const f of files) {
+      const L = lauxlib.luaL_newstate();
+      const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(path.join(modDir, f), 'utf8')));
+      expect(status, `${f}: ${status !== lua.LUA_OK ? to_jsstring(lua.lua_tostring(L, -1)) : ''}`).toBe(lua.LUA_OK);
+    }
+  });
+});
+
+describe('Action.lua parse', () => {
+  const parse = (text: string, lastSeq: number | null) =>
+    runLua(`
+      local Action = require('JevPlays/Action')
+      local cmd, reason = Action.parse(${JSON.stringify(text)}, ${lastSeq === null ? 'nil' : lastSeq})
+      return cmd or { reason = reason }
+    `);
+
+  it('reads a complete file and ignores other keys', () => {
+    expect(parse('seq=318\nskill=flee\nconfidence=0.91\n', null)).toEqual({ seq: 318, skill: 'flee' });
+  });
+
+  it('reads CRLF files and millisecond-sized seqs', () => {
+    expect(parse('seq=1765467000123\r\nskill=eat\r\n', null)).toEqual({ seq: 1765467000123, skill: 'eat' });
+  });
+
+  it('skips half-written files', () => {
+    const full = 'seq=318\nskill=fight\n';
+    for (const cut of [0, 3, 6, 8, 12, 15, 17]) {
+      expect(parse(full.slice(0, cut), null)).toEqual({ reason: 'incomplete' });
+    }
+    expect(parse('seq=5\nskill=dance\n', null)).toEqual({ reason: 'incomplete' });
+    expect(parse('seq=-5\nskill=eat\n', null)).toEqual({ reason: 'incomplete' });
+  });
+
+  it('skips a seq that did not change or went down, accepts a larger one', () => {
+    expect(parse('seq=10\nskill=eat\n', 10)).toEqual({ reason: 'stale' });
+    expect(parse('seq=9\nskill=eat\n', 10)).toEqual({ reason: 'stale' });
+    expect(parse('seq=11\nskill=eat\n', 10)).toEqual({ seq: 11, skill: 'eat' });
+  });
+});
+
+describe('Skills.lua lifecycle', () => {
+  it('wait keeps running and counts seconds', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('wait', PLAYER, 1000, 1)
+        Skills.update(run, PLAYER, 6500)
+        return Skills.report(run, 6500)
+      `),
+    ).toEqual({ name: 'wait', status: 'running', elapsedSec: 5 });
+  });
+
+  it('flee is done at once when no zombie is within 20 tiles', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(130, 100)
+        local run = Skills.start('flee', PLAYER, 0, 1)
+        return { report = Skills.report(run, 0), reason = run.reason }
+      `),
+    ).toEqual({ report: { name: 'flee', status: 'done', elapsedSec: 0 }, reason: 'no zombie within 20' });
+  });
+
+  it('eat fails when there is nothing to eat or drink', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('eat', PLAYER, 0, 1)
+        return { status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ status: 'failed', reason: 'nothing to eat or drink' });
+  });
+
+  it('fight swings at a zombie in reach and fails after 20 s, clearing the queue', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 500)   -- too soon for a second swing
+        Skills.update(run, PLAYER, 1000)
+        local swings, aiming = PLAYER.swings, PLAYER.aiming
+        local clearedBefore = CLEARED
+        Skills.update(run, PLAYER, 20001)
+        return {
+          swings = swings, aiming = aiming, status = run.status, reason = run.reason,
+          elapsedSec = Skills.report(run, 99999).elapsedSec,
+          cleared = CLEARED - clearedBefore, aimingAfter = PLAYER.aiming,
+        }
+      `),
+    ).toEqual({
+      swings: 2,
+      aiming: true,
+      status: 'failed',
+      reason: 'timeout after 20 s',
+      elapsedSec: 20,
+      cleared: 1,
+      aimingAfter: false,
+    });
+  });
+
+  it('fight does not swing without a ballistics controller: it fails instead of crashing the game', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      swings: 0, status: 'failed',
+      reason: 'no usable weapon (melee: cannot swing: player has no ballistics controller)',
+    });
+  });
+
+  it('fight swings once updateBallistics makes the controller', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        BALLISTICS_ON_UPDATE = {}
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ swings: 1, status: 'running' });
+  });
+
+  it('fight does not swing when the game has no getBallisticsController', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        PLAYER.getBallisticsController = nil
+        PLAYER.updateBallistics = nil
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ swings: 0, status: 'failed' });
+  });
+
+  it('fight fails without crashing when only an empty gun is held and there are no rounds', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = GUN()
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        return { swings = PLAYER.swings, shots = SHOTS, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      swings: 0, shots: 0, status: 'failed',
+      reason: 'no usable weapon (firearm: no gun with ammo; melee: no melee weapon)',
+    });
+  });
+
+  it('fight never swings with a gun still in hand', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = GUN()
+        INV = { BAT() }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local queued = QUEUE()[1] and QUEUE()[1].__class
+        FINISH_QUEUE()                            -- the equip ended but the gun is still in hand
+        Skills.update(run, PLAYER, 100)
+        return { queued = queued, swings = PLAYER.swings, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      queued: 'ISEquipWeaponAction', swings: 0, status: 'failed',
+      reason: 'no usable weapon (melee: cannot swing: a gun is in hand)',
+    });
+  });
+
+  it('fight fails at once with no weapon at all', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = nil
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        return { swings = PLAYER.swings, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      swings: 0, status: 'failed',
+      reason: 'no usable weapon (firearm: no gun with ammo; melee: no melee weapon)',
+    });
+  });
+
+  it('fight tries a gun first, as WEAPON_ORDER says', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = KNIFE
+        local gun = GUN({ chambered = true, ammo = 2 })
+        INV = { KNIFE, gun }
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local queued = QUEUE()[1] and QUEUE()[1].item == gun
+        RUN_QUEUE()
+        return { order = Skills.WEAPON_ORDER, kind = run.kind, equippedGun = queued, held = HELD == gun }
+      `),
+    ).toEqual({ order: ['firearm', 'melee'], kind: 'firearm', equippedGun: true, held: true });
+  });
+
+  it('fight uses melee first when WEAPON_ORDER puts it first', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        Skills.WEAPON_ORDER = { 'melee', 'firearm' }
+        local bat = BAT()
+        HELD = GUN({ chambered = true, ammo = 2 })
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 100)
+        return { kind = run.kind, held = HELD == bat, swings = PLAYER.swings, shots = SHOTS }
+      `),
+    ).toEqual({ kind: 'melee', held: true, swings: 1, shots: 0 });
+  });
+
+  it('fight aims, then shoots the nearest zombie with a loaded gun, even one still coming', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(105.5, 100.5)            -- 5 tiles: inside the fight range and the gun's range
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local early = { shots = SHOTS, aiming = PLAYER.aiming, faced = PLAYER.faced == z }
+        Skills.update(run, PLAYER, 800)
+        return { early = early, shots = SHOTS, swings = PLAYER.swings, status = run.status }
+      `),
+    ).toEqual({ early: { shots: 0, aiming: true, faced: true }, shots: 1, swings: 0, status: 'running' });
+  });
+
+  it('fight does not shoot without a ballistics controller and gives the gun up after 2 s', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        HELD = GUN({ chambered = true, ammo = 2 })
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 1500)
+        local before = { shots = SHOTS, status = run.status }
+        Skills.update(run, PLAYER, 2200)
+        return { before = before, shots = SHOTS, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      before: { shots: 0, status: 'running' }, shots: 0, status: 'failed',
+      reason: 'no usable weapon (firearm: cannot shoot: player has no ballistics controller; melee: no melee weapon)',
+    });
+  });
+
+  it('fight racks the next round between shots, with the gun lowered', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 3 })
+        HELD = gun
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)            -- shot 1
+        Skills.update(run, PLAYER, 800)            -- empty chamber: rack
+        local racking = { queued = QUEUE()[1] and QUEUE()[1].__class, aiming = PLAYER.aiming }
+        Skills.update(run, PLAYER, 900)            -- still racking: no shot
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 1000)           -- aim again
+        Skills.update(run, PLAYER, 1500)           -- aimed only 0.5 s: no shot yet
+        local mid = SHOTS
+        Skills.update(run, PLAYER, 1700)           -- shot 2
+        return { racking = racking, mid = mid, shots = SHOTS, ammo = gun.ammo, status = run.status }
+      `),
+    ).toEqual({
+      racking: { queued: 'ISRackFirearm', aiming: false }, mid: 1, shots: 2, ammo: 2, status: 'running',
+    });
+  });
+
+  it('fight reloads an empty gun from rounds in the bag, racks, then shoots', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN()
+        LOOSE = 2
+        INV = { gun }
+        HELD = nil
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local kind = run.kind
+        RUN_QUEUE()                                 -- equip
+        Skills.update(run, PLAYER, 100)
+        local reload = QUEUE()[1] and QUEUE()[1].__class
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 200)
+        local rack = QUEUE()[1] and QUEUE()[1].__class
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 300)
+        Skills.update(run, PLAYER, 900)
+        return { kind = kind, reload = reload, rack = rack, shots = SHOTS, loose = LOOSE, ammo = gun.ammo }
+      `),
+    ).toEqual({ kind: 'firearm', reload: 'ISReloadWeaponAction', rack: 'ISRackFirearm', shots: 1, loose: 0, ammo: 1 });
+  });
+
+  it('fight swaps an empty gun for a melee weapon when there are no rounds', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT()
+        HELD = GUN()
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local kind = run.kind
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 100)
+        return { kind = kind, held = HELD == bat, swings = PLAYER.swings, shots = SHOTS, status = run.status }
+      `),
+    ).toEqual({ kind: 'melee', held: true, swings: 1, shots: 0, status: 'running' });
+  });
+
+  // console.txt is the only view into a fight in the real game, so every step must leave a line.
+  const FIGHT_LOG = String.raw`
+    function FIGHT_LOG()
+      local out = {}
+      for _, line in ipairs(LOG) do
+        if string.find(line, '[JevPlays] fight: ', 1, true) then
+          out[#out + 1] = string.sub(line, #'[JevPlays] fight: ' + 1)
+        end
+      end
+      return out
+    end
+  `;
+
+  it('fight logs each step with a gun: aiming, waiting for ballistics, firing', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        BALLISTICS = nil
+        HELD = GUN({ chambered = true, ammo = 2 })
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 900)           -- still waiting: logged once only
+        BALLISTICS = {}
+        Skills.update(run, PLAYER, 1000)
+        return FIGHT_LOG()
+      `),
+    ).toEqual([
+      'Shotgun holds 3 rounds',
+      'using firearm Shotgun',
+      'aiming Shotgun at a zombie 2.0 tiles away',
+      'waiting for the ballistics controller before shooting',
+      'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 3 rounds',
+      'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+    ]);
+  });
+
+  it('fight keeps the camera on the player: pan-while-aiming is off while it runs, then put back', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = GUN({ chambered = true, ammo = 2 })
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local during = { pan = PAN_CAMERA, aiming = PLAYER.aiming }
+        Skills.update(run, PLAYER, 21000)          -- times out
+        local after = { pan = PAN_CAMERA, status = run.status }
+        -- A person who turned the option off keeps it off.
+        PAN_CAMERA = false
+        local run2 = Skills.start('fight', PLAYER, 0, 2)
+        Skills.update(run2, PLAYER, 100)
+        Skills.stop(run2, PLAYER, 200)
+        return { during = during, after = after, offStaysOff = PAN_CAMERA }
+      `),
+    ).toEqual({ during: { pan: false, aiming: true }, after: { pan: true, status: 'failed' }, offStaysOff: false });
+  });
+
+  it('fight that ends mid-swing keeps the camera setting off until the swing is over', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)            -- swings
+        SWINGING = true
+        z.x = 200                                  -- the hit put it down: no zombie within 6
+        Skills.update(run, PLAYER, 3100)
+        local ended = { status = run.status, pan = PAN_CAMERA }
+        Skills.update(run, PLAYER, 3300)           -- the swing still plays
+        local midSwing = PAN_CAMERA
+        SWINGING = false
+        Skills.update(run, PLAYER, 3500)           -- swing over
+        local camLine
+        for _, line in ipairs(LOG) do
+          if string.find(line, 'camera:', 1, true) then camLine = line end
+        end
+        return { ended = ended, midSwing = midSwing, after = PAN_CAMERA, line = camLine }
+      `),
+    ).toEqual({
+      ended: { status: 'done', pan: false },
+      midSwing: false,
+      after: true,
+      line: '[JevPlays] camera: pan-while-aiming setting put back 400 ms after the fight ended (player stopped aiming)',
+    });
+  });
+
+  it('fight puts the camera setting back after 5 s even if the player still aims', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        SWINGING = true
+        Skills.stop(run, PLAYER, 1000)
+        local wait = Skills.start('wait', PLAYER, 1000, 2)
+        Skills.update(wait, PLAYER, 5900)
+        local before = PAN_CAMERA
+        Skills.update(wait, PLAYER, 6000)
+        return { before = before, after = PAN_CAMERA }
+      `),
+    ).toEqual({ before: false, after: true });
+  });
+
+  it("a new fight while the setting waits to go back keeps the person's setting", () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        SWINGING = true
+        Skills.stop(run, PLAYER, 1000)
+        local run2 = Skills.start('fight', PLAYER, 1000, 2)
+        Skills.update(run2, PLAYER, 5000)          -- held again: no 5 s release from fight 1
+        local during = PAN_CAMERA
+        SWINGING = false
+        Skills.update(run2, PLAYER, 5100)          -- no zombie: fight 2 ends, not aiming
+        return { during = during, after = PAN_CAMERA }
+      `),
+    ).toEqual({ during: false, after: true });
+  });
+
+  it('fight puts the camera setting back when it fails at once', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = nil
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        return { status = run.status, pan = PAN_CAMERA }
+      `),
+    ).toEqual({ status: 'failed', pan: true });
+  });
+
+  it('fight logs whether each shot went off, where the player faced, and the rounds before and after', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 1 })
+        HELD = gun
+        local z = ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)            -- try 1 goes off
+        FIRE_EVENT('OnHitZombie', z, PLAYER, nil, gun)
+        Skills.update(run, PLAYER, 800)            -- empty chamber: rack
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 900)            -- aim again
+        DUD = true
+        FACE_MOUSE = { x = 0, y = 1 }              -- the game turned the player to the mouse
+        Skills.update(run, PLAYER, 1500)           -- try 2: the game takes it, nothing fires
+        Skills.update(run, PLAYER, 2000)           -- not 1.5 s yet: no verdict
+        local early = #FIGHT_LOG()
+        Skills.update(run, PLAYER, 3000)           -- 1.5 s: did not fire; try 3 starts
+        Skills.stop(run, PLAYER, 3100)             -- try 3 is still unanswered: said at the end
+        local log = FIGHT_LOG()
+        table.insert(log, 1, early)
+        return log
+      `),
+    ).toEqual([
+      9,
+      'Shotgun holds 2 rounds',
+      'using firearm Shotgun',
+      'aiming Shotgun at a zombie 2.0 tiles away',
+      'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 2 rounds',
+      'try 1 went off: shot 1, facing off by 0 deg, 1 rounds left',
+      'hit a zombie with Shotgun (hit 1)',
+      'racking Shotgun',
+      'aiming Shotgun at a zombie 2.0 tiles away',
+      'try 2: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
+      'try 2 did not fire (attackStarted=?, attacking=false, aiming=true, shove=false, canShoot=true, rounds 1)',
+      'try 3: firing Shotgun at a zombie 2.0 tiles away, facing off by 90 deg, 1 rounds',
+      'try 3 did not fire (attackStarted=?, attacking=false, aiming=false, shove=false, canShoot=true, rounds 1)',
+      'summary: 3 tries, 1 shots went off, 1 hits, rounds 2 -> 1',
+    ]);
+  });
+
+  it('fight ignores shots and hits that are not its own', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 1 })
+        FIRE_EVENT('OnWeaponSwingHitPoint', PLAYER, gun)   -- no fight running
+        FIRE_EVENT('OnHitZombie', ZOMBIE(1, 1), PLAYER, nil, gun)
+        HELD = gun
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        FIRE_EVENT('OnWeaponSwingHitPoint', PLAYER, KNIFE) -- a swing, not a shot
+        FIRE_EVENT('OnHitZombie', ZOMBIE(2, 2), {}, nil, gun) -- somebody else's hit
+        return { shots = run.shots, hits = run.hits }
+      `),
+    ).toEqual({ shots: 0, hits: 0 });
+  });
+
+  it('fight logs why a kind is skipped and each melee swing', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT()
+        HELD = GUN()
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 100)
+        return FIGHT_LOG()
+      `),
+    ).toEqual([
+      'skipping firearm: no gun with ammo',
+      'equipping Bat',
+      'using melee Bat',
+      'swinging Bat at a zombie 0.8 tiles away',
+    ]);
+  });
+
+  it('fight switches to melee when the gun runs dry mid-fight', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local bat = BAT()
+        HELD = GUN({ chambered = true, ammo = 0 })
+        INV = { HELD, bat }
+        ZOMBIE(101.3, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)             -- the last round
+        Skills.update(run, PLAYER, 800)             -- out of ammo: equip the bat
+        local kind, aiming = run.kind, PLAYER.aiming
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 900)
+        return { shots = SHOTS, kind = kind, aimingAtSwitch = aiming, held = HELD == bat, swings = PLAYER.swings }
+      `),
+    ).toEqual({ shots: 1, kind: 'melee', aimingAtSwitch: false, held: true, swings: 1 });
+  });
+
+  it('gunState reads magazines the way the game reload does', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local mag = { getCurrentAmmoCount = function() return 5 end }
+        local emptyMag = { getCurrentAmmoCount = function() return 0 end }
+        LOOSE = 0
+        local a = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', bestMag = mag }))
+        local b = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', bestMag = emptyMag }))
+        local c = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', clip = true }))
+        LOOSE = 10
+        local d = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip', clip = true }))
+        local e = Skills.gunState(PLAYER, GUN({ magType = 'Base.9mmClip' }))
+        local f = Skills.gunState(PLAYER, GUN({ jammed = true }))
+        local g = Skills.gunState(PLAYER, GUN({ ammo = 1 }))
+        return { a = a, b = b or 'none', c = c or 'none', d = d, e = e or 'none', f = f or 'none', g = g }
+      `),
+    ).toEqual({ a: 'reload', b: 'none', c: 'none', d: 'reload', e: 'none', f: 'none', g: 'rack' });
+  });
+
+  it('an error inside a skill update only fails that skill', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(101.3, 100.5)
+        PLAYER.faceThisObject = function() error('boom') end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local ok = pcall(Skills.update, run, PLAYER, 100)
+        return { ok = ok, status = run.status, hasError = run.reason:find('boom') ~= nil }
+      `),
+    ).toEqual({ ok: true, status: 'failed', hasError: true });
+  });
+
+  it('fight is done when no zombie is within Skills.FIGHT_RANGE (6) tiles', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(107, 100.5)                         -- 6.5 tiles: outside the range
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { range = Skills.FIGHT_RANGE, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ range: 6, status: 'done', reason: 'no zombie within 6' });
+  });
+
+  // tsk_11: a zombie behind a closed door, a wall or a window is not a target.
+  it('fight passes over a nearer zombie behind a closed door and shoots the one it can see', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local door = ZOMBIE(102.5, 100.5); door.hidden = true   -- 2 tiles, behind a closed door
+        local seen = ZOMBIE(100.5, 104.5)                        -- 4 tiles, in the open
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { faced = PLAYER.faced == seen, shots = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      faced: true,
+      shots: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'passing over 1 nearer zombie behind a wall, door or window',
+        'aiming Shotgun at a zombie 4.0 tiles away',
+        'try 1: firing Shotgun at a zombie 4.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('melee walks to the zombie it can reach, not the nearer one behind a window', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local win = ZOMBIE(102.5, 100.5); win.walled = true     -- seen through a window, no way to it
+        ZOMBIE(100.5, 104.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        return { status = run.status, walkTo = walk and { walk.target.x, walk.target.y } }
+      `),
+    ).toEqual({ status: 'running', walkTo: [100, 104] });
+  });
+
+  it('fight is done when the only zombies within 6 are behind a closed door or a wall', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local a = ZOMBIE(102.5, 100.5); a.hidden = true
+        local b = ZOMBIE(100.5, 103.5); b.walled = true
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { status = run.status, reason = run.reason, shots = SHOTS, aiming = PLAYER.aiming == true }
+      `),
+    ).toEqual({
+      status: 'done',
+      reason: 'no zombie within 6 that the player can see and reach (2 behind a wall, door or window)',
+      shots: 0,
+      aiming: false,
+    });
+  });
+
+  // tsk_11: the gun's sound with no shot came from calling the attack hook for an attack the game
+  // then turned into a shove (zombie inside the gun's minimum range) or did not take at all.
+  it('fight lets the game shove a zombie inside the gun minimum range: no shot, no shot sound', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(101.0, 100.5)                       -- 0.5 tiles: inside the 0.61-tile minimum range
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { hooks = SHOTS, shoves = SHOVES, chambered = HELD.chambered, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      hooks: 0,
+      shoves: 1,
+      chambered: true,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 0.5 tiles away',
+        "try 1: zombie 0.5 tiles away is inside Shotgun's 0.61-tile minimum range: the game shoves it instead of shooting",
+      ],
+    });
+  });
+
+  it('fight does not ask for a shot while the game would not take one (recoil, gun not ready)', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ZOMBIE(102.5, 100.5)
+        HELD = GUN({ chambered = true, ammo = 2 })
+        NOT_READY = { recoil = 1 }
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 900)           -- still waiting: logged once
+        NOT_READY = { ready = false }
+        Skills.update(run, PLAYER, 1000)
+        local before = SHOTS
+        NOT_READY = {}
+        Skills.update(run, PLAYER, 1100)
+        return { before = before, after = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      before: 0,
+      after: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 2.0 tiles away',
+        'waiting to shoot: recoil',
+        'waiting to shoot: the gun is not ready in hand',
+        'try 1: firing Shotgun at a zombie 2.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('melee walks up to a zombie 4-6 tiles away, then stops walking and swings', () => {
+    const out = runLua(`
+      local Skills = require('JevPlays/Skills')
+      local z = ZOMBIE(105.5, 100.5)             -- 5 tiles; the knife reaches 1.0
+      local run = Skills.start('fight', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 100)
+      local walk = QUEUE()[1]
+      local first = { status = run.status, kind = run.kind, swings = PLAYER.swings,
+        walking = walk ~= nil and walk.__class == 'ISWalkToTimedAction',
+        target = walk and { walk.target:getX(), walk.target:getY() } }
+      Skills.update(run, PLAYER, 300)            -- still walking, zombie where it was: same walk
+      local kept = QUEUE()[1] == walk and #QUEUE() == 1
+      z.x, z.y = 103.5, 102.5                    -- it moved 2.8 tiles: walk to where it is now
+      Skills.update(run, PLAYER, 500)
+      local rewalk = QUEUE()[1]
+      local repathed = rewalk ~= walk and { rewalk.target:getX(), rewalk.target:getY() }
+      PLAYER.x, PLAYER.y = 103.5, 101.7          -- the walk got there: 0.8 tiles, in reach
+      local clearedBefore = CLEARED
+      Skills.update(run, PLAYER, 700)
+      return { first = first, kept = kept, repathed = repathed, swings = PLAYER.swings,
+        stoppedWalk = CLEARED > clearedBefore, faced = PLAYER.faced == z }
+    `);
+    expect(out).toEqual({
+      first: { status: 'running', kind: 'melee', swings: 0, walking: true, target: [105, 100] },
+      kept: true,
+      repathed: [103, 102],
+      swings: 1,
+      stoppedWalk: true,
+      faced: true,
+    });
+  });
+
+  // tsk_12: shots missed zombies on the ground, and a fallen zombie was taken before one at hand.
+  it('fight shoots a standing zombie before a nearer helpless one on the ground', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(102.5, 100.5); fallen.down = true   -- 2 tiles, knocked down
+        local standing = ZOMBIE(100.5, 104.5)                      -- 4 tiles, standing
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { faced = PLAYER.faced == standing, shots = SHOTS, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      faced: true,
+      shots: 1,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'taking the standing zombie 4.0 tiles away over 1 nearer helpless on the ground',
+        'aiming Shotgun at a zombie 4.0 tiles away',
+        'try 1: firing Shotgun at a zombie 4.0 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('a crawler is a threat: taken by distance with standing ones, hit with melee, not shot', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local crawler = ZOMBIE(102.5, 100.5); crawler.crawling = true   -- 2 tiles, crawling
+        ZOMBIE(100.5, 104.5)                                             -- 4 tiles, standing
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local bat = BAT(); INV = { bat }
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local equip = QUEUE()[1]
+        return { shots = SHOTS, kind = Skills.zombieKind(crawler),
+          equipsBat = equip ~= nil and equip.item == bat, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      shots: 0,
+      kind: 'crawler',
+      equipsBat: true,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'target is a zombie crawling on the ground 2.0 tiles away',
+        'equipping Bat',
+      ],
+    });
+  });
+
+  it('a standing zombie nearer than a crawler is taken first', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local crawler = ZOMBIE(104.5, 100.5); crawler.crawling = true   -- 4 tiles, crawling
+        local standing = ZOMBIE(100.5, 102.5)                            -- 2 tiles, standing
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        return { faced = PLAYER.faced == standing, shots = SHOTS }
+      `),
+    ).toEqual({ faced: true, shots: 1 });
+  });
+
+  it('helpless zombies on the ground come after standing and crawling ones', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(101.5, 100.5); fallen.down = true          -- 1 tile, knocked down
+        local crawler = ZOMBIE(100.5, 103.5); crawler.crawling = true    -- 3 tiles, crawling
+        ZOMBIE(105.5, 100.5)                                              -- 5 tiles, standing
+        local near = Skills.zombiesNear(PLAYER, 6)
+        local order = {}
+        for _, z in ipairs(near) do order[#order + 1] = z.kind end
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        return { order = order, walkTo = walk and { walk.target.x, walk.target.y } }
+      `),
+    ).toEqual({ order: ['crawler', 'standing', 'helpless'], walkTo: [100, 103] });
+  });
+
+  it('with only a helpless zombie left, melee walks up and finishes it off', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(103.5, 100.5); fallen.down = true          -- 3 tiles, knocked down
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        local walkTo = walk and { walk.target.x, walk.target.y }
+        PLAYER.x = 102.7                                                  -- got there: 0.8 tiles
+        Skills.update(run, PLAYER, 300)
+        Skills.update(run, PLAYER, 1200)
+        local swings = PLAYER.swings
+        fallen.dead = true
+        Skills.update(run, PLAYER, 1400)
+        return { walkTo = walkTo, swings = swings, status = run.status, reason = run.reason, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      walkTo: [103, 100],
+      swings: 2,
+      status: 'done',
+      reason: 'no zombie within 6',
+      log: [
+        'skipping firearm: no gun with ammo',
+        'using melee Knife',
+        'finishing off a helpless zombie on the ground 3.0 tiles away',
+        'walking up to a zombie 3.0 tiles away',
+        'swinging Knife at a zombie 0.8 tiles away',
+        'swinging Knife at a zombie 0.8 tiles away',
+      ],
+    });
+  });
+
+  it('with no melee weapon, a zombie on the ground is stomped, not shot; it is shot once it stands', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(103.5, 100.5); z.down = true                    -- 3 tiles, knocked down
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        local walkTo = walk and { walk.target.x, walk.target.y }
+        PLAYER.x = 103.3                                                  -- on its square: 0.2 tiles
+        Skills.update(run, PLAYER, 300)
+        local stomped = { stomps = STOMPS, shots = SHOTS, shoveAfter = PLAYER.doShove }
+        z.down = false; z.x = 105.5                                       -- it gets up, 2.2 tiles off
+        Skills.update(run, PLAYER, 1200)
+        Skills.update(run, PLAYER, 1900)
+        return { walkTo = walkTo, stomped = stomped, shots = SHOTS, shoveAtShot = PLAYER.doShove,
+          log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      walkTo: [103, 100],
+      stomped: { stomps: 1, shots: 0, shoveAfter: true },
+      shots: 1,
+      shoveAtShot: false,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'finishing off a helpless zombie on the ground 3.0 tiles away',
+        'walking up to a zombie 3.0 tiles away',
+        'stomping a zombie on the ground 0.2 tiles away',
+        'aiming Shotgun at a zombie 2.2 tiles away',
+        'try 1: firing Shotgun at a zombie 2.2 tiles away, facing off by 0 deg, 3 rounds',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('stomp walks to the point the zombie lies on, and stops aiming first so the game does not drop the walk', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
+          return { __class = 'ISPathFindAction', x = x, y = y, aimingWhenAsked = p:isAiming() } end }
+        local z = ZOMBIE(103.5, 100.5); z.down = true                    -- 3 tiles, knocked down
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local first = QUEUE()[1]
+        PLAYER.x = 102.95                                                 -- 0.55 tiles: not yet in reach
+        FINISH_QUEUE()
+        Skills.update(run, PLAYER, 200)
+        local at055 = { stomps = STOMPS, walk = QUEUE()[1] and QUEUE()[1].__class }
+        PLAYER.x = 103.1                                                  -- 0.4 tiles
+        Skills.update(run, PLAYER, 300)
+        local stomped = { stomps = STOMPS, aiming = PLAYER:isAiming() }
+        z.x = 104.5                                                       -- pushed off: 1.4 tiles
+        Skills.update(run, PLAYER, 500)
+        local again = QUEUE()[1]
+        return { first = { first.__class, first.x, first.y }, at055 = at055, stomped = stomped,
+          again = { again.__class, again.x, again.aimingWhenAsked }, shots = SHOTS }
+      `),
+    ).toEqual({
+      first: ['ISPathFindAction', 103.5, 100.5],
+      at055: { stomps: 0, walk: 'ISPathFindAction' },
+      stomped: { stomps: 1, aiming: true },
+      again: ['ISPathFindAction', 104.5, false],
+      shots: 0,
+    });
+  });
+
+  it('a melee swing that leaves the player aiming does not keep the next walk from going', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles: in reach
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local swung = { swings = PLAYER.swings, aiming = PLAYER:isAiming() }
+        z.x = 104.5                                                       -- it steps back: 4 tiles
+        Skills.update(run, PLAYER, 300)
+        local walk = QUEUE()[1]
+        return { swung = swung, walk = walk and walk.__class, aiming = PLAYER:isAiming() }
+      `),
+    ).toEqual({ swung: { swings: 1, aiming: true }, walk: 'ISWalkToTimedAction', aiming: false });
+  });
+
+  it('a rack the game drops at once is asked again only after 0.6 s; the gun is given up after 4', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = false, ammo = 3, jammed = true })  -- jammed: racking never helps
+        ISReloadWeaponAction.canRack = function(g) return true end
+        HELD = gun
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local racks = {}
+        local function racked(now)
+          Skills.update(run, PLAYER, now)
+          local n = #QUEUE()
+          FINISH_QUEUE()                                                  -- the game drops it
+          racks[#racks + 1] = n
+        end
+        for _, now in ipairs({ 100, 116, 133, 700, 716, 1300, 1900, 2500 }) do racked(now) end
+        return { racks = racks, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      racks: [1, 0, 0, 1, 0, 1, 1, 0],
+      status: 'failed',
+      reason: 'no usable weapon (firearm: the gun still cannot fire after reloading; melee: no melee weapon)',
+    });
+  });
+
+  it('a rack waits for the shot animation to end before it is asked', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local gun = GUN({ chambered = true, ammo = 3 })
+        HELD = gun
+        ZOMBIE(102.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 700)                                   -- shot 1
+        SWINGING = true                                                   -- the shot animation still plays
+        Skills.update(run, PLAYER, 800)
+        local during = #QUEUE()
+        SWINGING = false
+        Skills.update(run, PLAYER, 850)
+        return { shots = SHOTS, during = during, after = QUEUE()[1] and QUEUE()[1].__class }
+      `),
+    ).toEqual({ shots: 1, during: 0, after: 'ISRackFirearm' });
+  });
+
+  it('fight holds aim until the gun points at the zombie and the aiming delay runs out, levels the aim', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        LOOK, DELAY, VERT = 0.5, 0, nil                                   -- the body still turning: 29 deg off
+        function PLAYER:getLookAngleRadians() return LOOK end
+        function PLAYER:getAimingDelay() return DELAY end
+        function PLAYER:getCurrentVerticalAimAngle() return VERT or 12 end
+        function PLAYER:setTargetVerticalAimAngle(v) VERT = v end
+        ZOMBIE(105.5, 100.5)                                              -- 5 tiles east
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        local turning = SHOTS
+        LOOK, DELAY = 0, 5
+        Skills.update(run, PLAYER, 900)
+        local delayed = SHOTS
+        DELAY = 0
+        Skills.update(run, PLAYER, 1000)
+        return { turning = turning, delayed = delayed, shots = SHOTS, vert = VERT, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      turning: 0,
+      delayed: 0,
+      shots: 1,
+      vert: 0,
+      log: [
+        'Shotgun holds 3 rounds',
+        'using firearm Shotgun',
+        'aiming Shotgun at a zombie 5.0 tiles away',
+        'holding aim: the gun points 2.40 tiles beside the zombie (29 deg)',
+        'try 1: firing Shotgun at a zombie 5.0 tiles away, facing off by 0 deg, 3 rounds, gun off by 0 deg, aiming delay 0.0, vertical aim 0 deg',
+        'try 1 went off: shot 1, facing off by 0 deg, 2 rounds left',
+      ],
+    });
+  });
+
+  it('fight shoots anyway after 1.5 s when the aim never settles', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        function PLAYER:getLookAngleRadians() return 0.5 end
+        ZOMBIE(105.5, 100.5)
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        Skills.update(run, PLAYER, 2200)
+        local early = SHOTS
+        Skills.update(run, PLAYER, 2300)
+        local log = FIGHT_LOG()
+        return { early = early, shots = SHOTS, line = log[5] }
+      `),
+    ).toEqual({
+      early: 0, shots: 1,
+      line: 'shooting after 1.5 s of aim: the gun points 2.40 tiles beside the zombie (29 deg)',
+    });
+  });
+
+  it('after a melee weapon was taken out for a zombie on the ground, the gun comes back for a standing one', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(101.3, 100.5); fallen.down = true          -- 0.8 tiles, knocked down
+        local gun = GUN({ chambered = true, ammo = 2 })
+        HELD = gun
+        local bat = BAT(); INV = { bat }
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)                                  -- equips the bat
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 200)                                  -- swings at the fallen one
+        local first = { held = HELD == bat, swings = PLAYER.swings, shots = SHOTS }
+        fallen.dead = true
+        local standing = ZOMBIE(100.5, 104.5)                            -- a standing one, 4 tiles
+        Skills.update(run, PLAYER, 1000)                                 -- takes the gun out again
+        RUN_QUEUE()
+        Skills.update(run, PLAYER, 1100)
+        Skills.update(run, PLAYER, 1800)
+        return { first = first, held = HELD == gun, shots = SHOTS, faced = PLAYER.faced == standing,
+          kind = run.kind }
+      `),
+    ).toEqual({ first: { held: true, swings: 1, shots: 0 }, held: true, shots: 1, faced: true, kind: 'firearm' });
+  });
+
+  it('melee turns from a zombie on the ground to a standing one that walks up', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(101.3, 100.5); fallen.down = true    -- 0.8 tiles, on the ground, in reach
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)                            -- only one on the ground: swing at it
+        local first = { swings = PLAYER.swings, faced = PLAYER.faced == fallen }
+        local walker = ZOMBIE(100.5, 101.4)                        -- a standing one comes up: 0.9 tiles
+        Skills.update(run, PLAYER, 2000)
+        return { first = first, swings = PLAYER.swings, faced = PLAYER.faced == walker, status = run.status }
+      `),
+    ).toEqual({ first: { swings: 1, faced: true }, swings: 2, faced: true, status: 'running' });
+  });
+
+  it('melee walks to a standing zombie rather than a nearer one on the ground', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local fallen = ZOMBIE(102.5, 100.5); fallen.down = true    -- 2 tiles, on the ground
+        ZOMBIE(100.5, 104.5)                                       -- 4 tiles, standing
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        local walk = QUEUE()[1]
+        return { swings = PLAYER.swings, walkTo = walk and { walk.target.x, walk.target.y } }
+      `),
+    ).toEqual({ swings: 0, walkTo: [100, 104] });
+  });
+
+  it('fight does not count dead zombies', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local dead = ZOMBIE(101.5, 100.5); dead.dead = true        -- 1 tile, dead
+        local alive = ZOMBIE(100.5, 104.5)                         -- 4 tiles
+        HELD = GUN({ chambered = true, ammo = 2 })
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        Skills.update(run, PLAYER, 800)
+        local first = { faced = PLAYER.faced == alive, shots = SHOTS }
+        alive.dead = true
+        Skills.update(run, PLAYER, 1600)
+        return { first = first, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ first: { faced: true, shots: 1 }, status: 'done', reason: 'no zombie within 6' });
+  });
+
+  it('melee lets the game shove a standing zombie inside the weapon minimum range', () => {
+    expect(
+      runLua(`
+        ${FIGHT_LOG}
+        local Skills = require('JevPlays/Skills')
+        function KNIFE:getMinRange() return 0.61 end
+        local attempts = 0
+        local attempt = PLAYER.AttemptAttack
+        function PLAYER:AttemptAttack(c) attempts = attempts + 1; return attempt(self, c) end
+        ZOMBIE(101.0, 100.5)                                       -- 0.5 tiles
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { attempts = attempts, log = FIGHT_LOG() }
+      `),
+    ).toEqual({
+      attempts: 1,
+      log: [
+        'skipping firearm: no gun with ammo',
+        'using melee Knife',
+        "zombie 0.5 tiles away is inside Knife's 0.61-tile minimum range: the game shoves it",
+      ],
+    });
+  });
+
+  it('stop interrupts a running skill and clears the queue', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local run = Skills.start('wait', PLAYER, 0, 1)
+        local before = CLEARED
+        Skills.stop(run, PLAYER, 3000)
+        return { report = Skills.report(run, 9000), reason = run.reason, cleared = CLEARED - before }
+      `),
+    ).toEqual({ report: { name: 'wait', status: 'failed', elapsedSec: 3 }, reason: 'interrupted', cleared: 1 });
+  });
+});
+
+// Drives Main.lua's OnTick with a fake clock, in-memory action.txt/testkit.txt and a captured state.json.
+const LOOP_FOR_KIT = String.raw`
+    NOW = 0
+    getTimestampMs = function() return NOW end
+    ACTION = nil
+    TESTKIT = nil
+    getFileReader = function(name, create)
+      local text = ACTION
+      if name == 'JevPlays/testkit.txt' then text = TESTKIT end
+      if text == nil then return nil end
+      local lines, i = {}, 0
+      for line in string.gmatch(text, '[^\n]+') do lines[#lines + 1] = line end
+      return { readLine = function() i = i + 1; return lines[i] end, close = function() end }
+    end
+    STATE = nil
+    getFileWriter = function()
+      return { write = function(_, text) STATE = text end, close = function() end }
+    end
+    local tick
+    Events = { OnTick = { Add = function(fn) tick = fn end } }
+    require('JevPlays/Main')
+    function STEP(ms) NOW = NOW + ms; tick() end
+    function SKILL()
+      local s = string.match(STATE, '"skill":(%b{})')
+      return s
+    end
+  `;
+
+describe('Main.lua command loop', () => {
+  const LOOP = LOOP_FOR_KIT;
+
+  it('ignores a command left from before, then runs, keeps and replaces skills', () => {
+    const out = runLua(`
+      ${LOOP}
+      local seen = {}
+      ACTION = 'seq=50\\nskill=fight\\n'         -- written before the game loaded
+      STEP(1000)
+      seen[#seen + 1] = SKILL()
+      ZOMBIE(110, 100)                          -- 9.5 tiles away: flee has something to run from
+      ACTION = 'seq=51\\nskill=flee\\n'
+      STEP(1000)
+      seen[#seen + 1] = SKILL()
+      local queued = #QUEUE()
+      ACTION = 'seq=52\\nskill=flee\\n'           -- same skill while running: keeps going
+      STEP(1000)
+      seen[#seen + 1] = SKILL()
+      ACTION = 'seq=53\\nskill=eat\\n'            -- different skill: interrupts flee
+      local clearedBefore = CLEARED
+      STEP(1000)
+      seen[#seen + 1] = SKILL()
+      ACTION = 'seq=52\\nskill=flee\\n'           -- lower seq: ignored
+      STEP(1000)
+      seen[#seen + 1] = SKILL()
+      return { seen = seen, queuedByFlee = queued, clearedOnInterrupt = CLEARED - clearedBefore }
+    `) as { seen: string[]; queuedByFlee: number; clearedOnInterrupt: number };
+    expect(out.seen.map((s) => JSON.parse(s))).toEqual([
+      { elapsedSec: 0, name: 'wait', status: 'running' },
+      { elapsedSec: 0, name: 'flee', status: 'running' },
+      { elapsedSec: 1, name: 'flee', status: 'running' },
+      { elapsedSec: 0, name: 'eat', status: 'failed' },
+      { elapsedSec: 0, name: 'eat', status: 'failed' },
+    ]);
+    expect(out.queuedByFlee).toBe(1);
+    expect(out.clearedOnInterrupt).toBeGreaterThanOrEqual(1);
+  });
+
+  it('says which build it loaded: the deployed Build.lua, else dev', () => {
+    const loadedLine = `
+      for _, line in ipairs(LOG) do
+        if string.find(line, '[JevPlays] loaded', 1, true) then return line end
+      end
+    `;
+    const dev = runLua(`${LOOP}\n${loadedLine}`) as string;
+    expect(dev).toMatch(/^\[JevPlays\] loaded build dev; writing /);
+    const built = runLua(`
+      package.preload['JevPlays/Build'] = function() return 'abc1234' end
+      ${LOOP}
+      ${loadedLine}
+    `) as string;
+    expect(built).toMatch(/^\[JevPlays\] loaded build abc1234; writing /);
+  });
+
+  it('runs the first command when there was no action.txt at load', () => {
+    const out = runLua(`
+      ${LOOP}
+      STEP(1000)
+      ACTION = 'seq=1765467000123\\nskill=eat\\n'
+      STEP(1000)
+      return { skill = SKILL() }
+    `) as { skill: string };
+    expect(JSON.parse(out.skill)).toEqual({ elapsedSec: 0, name: 'eat', status: 'failed' });
+  });
+});
+
+// TEST ONLY kit (tsk_9): a stand-in inventory that AddItem fills, with the item setters testkit uses.
+const KIT_INV = String.raw`
+  ADDED = {}
+  local function item(fullType)
+    local it = { __class = 'InventoryItem', fullType = fullType, modData = {}, ammo = 3, chambered = false,
+      clip = false, max = 15 }
+    if fullType == 'Base.Pistol' or fullType == 'Base.Revolver' then
+      it.__class = 'HandWeapon'
+      if fullType == 'Base.Revolver' then it.max = 6 end
+    end
+    function it:getModData() return self.modData end
+    function it:getDisplayName() return self.fullType end
+    function it:isAimedFirearm() return self.__class == 'HandWeapon' end
+    function it:setContainsClip(v) self.clip = v end
+    function it:setCurrentAmmoCount(n) self.ammo = n end
+    function it:getCurrentAmmoCount() return self.ammo end
+    function it:getMaxAmmo() return self.max end
+    function it:setRoundChambered(v) self.chambered = v end
+    function it:isRoundChambered() return self.chambered end
+    function it:haveChamber() return self.fullType == 'Base.Pistol' end
+    function it:getContainer() return CONTAINER end
+    return it
+  end
+  CONTAINER = {
+    AddItem = function(_, fullType)
+      if fullType == 'Base.Missing' then return nil end
+      local it = item(fullType)
+      INV[#INV + 1] = it
+      return it
+    end,
+    DoRemoveItem = function(_, it)
+      for i, v in ipairs(INV) do if v == it then table.remove(INV, i); return end end
+    end,
+    getAllEvalRecurse = function(_, f)
+      local out = {}
+      for _, it in ipairs(INV) do if f(it) then out[#out + 1] = it end end
+      return LIST(out)
+    end,
+  }
+  function PLAYER:getInventory() return CONTAINER end
+  function PLAYER:getSecondaryHandItem() return nil end
+  function PLAYER:removeFromHands(it) if HELD == it then HELD = nil end end
+  -- Jack's own bat, unmarked: clear must leave it.
+  OWN = item('Base.BaseballBat')
+  OWN.modData = {}
+  function OWN:getModData() return {} end
+  INV = { OWN }
+  function NAMES()
+    local out = {}
+    for _, it in ipairs(INV) do out[#out + 1] = it.fullType end
+    return out
+  end
+`;
+
+describe('TestKit.lua (test only)', () => {
+  it('parses testkit.txt like action.txt, and testkit is not a skill', () => {
+    expect(
+      runLua(`
+        local TestKit = require('JevPlays/TestKit')
+        local Action = require('JevPlays/Action')
+        local a = TestKit.parse('seq=9\\nkit=all\\n', nil)
+        local _, cut = TestKit.parse('seq=9\\nkit=emp', nil)
+        local _, bad = TestKit.parse('seq=9\\nkit=rocket\\n', nil)
+        local _, stale = TestKit.parse('seq=9\\nkit=gun\\n', 9)
+        local _, asSkill = Action.parse('seq=9\\nskill=testkit\\n', nil)
+        return { a = a, cut = cut, bad = bad, stale = stale, asSkill = asSkill }
+      `),
+    ).toEqual({ a: { seq: 9, kit: 'all' }, cut: 'incomplete', bad: 'incomplete', stale: 'stale', asSkill: 'incomplete' });
+  });
+
+  it('gun adds a loaded, chambered pistol and a box of rounds; emptygun an empty revolver', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      local TestKit = require('JevPlays/TestKit')
+      local gunMsg = TestKit.run(PLAYER, 'gun')
+      local emptyMsg = TestKit.run(PLAYER, 'emptygun')
+      local pistol, revolver = INV[2], INV[4]
+      return { gunMsg = gunMsg, emptyMsg = emptyMsg, names = NAMES(),
+        pistol = { ammo = pistol.ammo, clip = pistol.clip, chambered = pistol.chambered },
+        revolver = { ammo = revolver.ammo, chambered = revolver.chambered },
+        marked = INV[3].modData.JevPlaysTestkit }
+    `);
+    expect(out).toEqual({
+      gunMsg: 'gun added Base.Pistol (16 rounds), Base.Bullets9mmBox',
+      emptyMsg: 'emptygun added Base.Revolver (0 rounds)',
+      names: ['Base.BaseballBat', 'Base.Pistol', 'Base.Bullets9mmBox', 'Base.Revolver'],
+      pistol: { ammo: 15, clip: true, chambered: true },
+      revolver: { ammo: 0, chambered: false },
+      marked: true,
+    });
+  });
+
+  it('all adds every kit; clear takes back only testkit items, out of the hands too', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      local TestKit = require('JevPlays/TestKit')
+      local allMsg = TestKit.run(PLAYER, 'all')
+      local afterAll = NAMES()
+      HELD = INV[2]                                  -- the testkit pistol in hand
+      local clearMsg = TestKit.run(PLAYER, 'clear')
+      local again = TestKit.run(PLAYER, 'clear')
+      return { allMsg = allMsg, afterAll = afterAll, clearMsg = clearMsg, again = again,
+        left = NAMES(), held = HELD == nil }
+    `);
+    expect(out).toEqual({
+      allMsg: 'all added Base.Pistol (16 rounds), Base.Bullets9mmBox, Base.Revolver (0 rounds), Base.BaseballBat',
+      afterAll: ['Base.BaseballBat', 'Base.Pistol', 'Base.Bullets9mmBox', 'Base.Revolver', 'Base.BaseballBat'],
+      clearMsg: 'clear removed 4: Base.Pistol, Base.Bullets9mmBox, Base.Revolver, Base.BaseballBat',
+      again: 'clear removed nothing (no testkit items)',
+      left: ['Base.BaseballBat'],
+      held: true,
+    });
+  });
+
+  it('reports a failure instead of throwing', () => {
+    expect(
+      runLua(`
+        ${KIT_INV}
+        CONTAINER.AddItem = function() error('no room') end
+        return require('JevPlays/TestKit').run(PLAYER, 'melee')
+      `),
+    ).toMatch(/^melee failed: .*no room/);
+  });
+
+  it('Main.lua ignores a testkit.txt left from before, runs a newer one, logs it and puts it in state.json', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${LOOP_FOR_KIT}
+      TESTKIT = 'seq=5\\nkit=melee\\n'
+      STEP(1000)
+      local before = NAMES()
+      TESTKIT = 'seq=6\\nkit=melee\\n'
+      STEP(1000)
+      local line
+      for _, l in ipairs(LOG) do if string.find(l, 'testkit: ', 1, true) then line = l end end
+      return { before = before, after = NAMES(), line = line,
+        state = string.match(STATE, '"testkit":(%b{})'), skill = SKILL() }
+    `) as { before: string[]; after: string[]; line: string; state: string; skill: string };
+    expect(out.before).toEqual(['Base.BaseballBat']);
+    expect(out.after).toEqual(['Base.BaseballBat', 'Base.BaseballBat']);
+    expect(out.line).toBe('[JevPlays] testkit: melee added Base.BaseballBat');
+    expect(JSON.parse(out.state)).toEqual({ seq: 6, result: 'melee added Base.BaseballBat' });
+    // The kit is not a skill: the running skill (wait) is left alone.
+    expect(JSON.parse(out.skill)).toMatchObject({ name: 'wait', status: 'running' });
+  });
+});
+
+// TEST ONLY scenarios (tsk_14): the game's spawn and removal calls, reduced to the ZOMBIES list.
+const SCENARIO_WORLD = String.raw`
+  SPAWNED = {}
+  addZombiesInOutfit = function(x, y, z, n, outfit, female, crawler, fallOnFront, fakeDead, knocked)
+    local zed = ZOMBIE(x + 0.5, y + 0.5)
+    zed.__class = 'IsoZombie'
+    zed.crawling = crawler
+    zed.down = knocked or crawler
+    zed.modData = {}
+    function zed:getModData() return self.modData end
+    function zed:knockDown() self.down = true end
+    function zed:getHealth() return self.dead and 0 or 1 end
+    function zed:removeFromWorld() self.removed = true end
+    function zed:removeFromSquare()
+      for i, v in ipairs(ZOMBIES) do if v == self then table.remove(ZOMBIES, i); return end end
+    end
+    SPAWNED[#SPAWNED + 1] = { x = x, y = y, crawler = crawler, knocked = knocked }
+    return LIST({ zed })
+  end
+  GOD = false
+  function PLAYER:setGodMod(v) GOD = v end
+  function PLAYER:isGodMod() return GOD end
+  HEALED = 0
+  function PLAYER:getBodyDamage() return { RestoreToFullHealth = function() HEALED = HEALED + 1 end } end
+  function SCENARIO_LINES()
+    local out = {}
+    for _, l in ipairs(LOG) do if string.find(l, '[JevPlays] scenario ', 1, true) and string.find(l, ': ', 1, true)
+      and (string.find(l, 'PASS', 1, true) or string.find(l, 'FAIL', 1, true) or string.find(l, 'SKIP', 1, true)) then
+      out[#out + 1] = l end end
+    return out
+  end
+`;
+
+describe('Scenario.lua (test only)', () => {
+  it('parses scenario.txt like action.txt, and scenario is not a skill', () => {
+    expect(
+      runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local Action = require('JevPlays/Action')
+        local a = Scenario.parse('seq=9\\nname=downed-mixed\\n', nil)
+        local _, cut = Scenario.parse('seq=9\\nname=downed-', nil)
+        local _, bad = Scenario.parse('seq=9\\nname=rocket\\n', nil)
+        local _, stale = Scenario.parse('seq=9\\nname=all\\n', 9)
+        local _, asSkill = Action.parse('seq=9\\nskill=scenario\\n', nil)
+        local names = {}
+        for _, s in ipairs(Scenario.LIST) do names[#names + 1] = s.name end
+        return { a = a, cut = cut, bad = bad, stale = stale, asSkill = asSkill, names = names }
+      `),
+    ).toEqual({
+      a: { seq: 9, name: 'downed-mixed' },
+      cut: 'incomplete',
+      bad: 'incomplete',
+      stale: 'stale',
+      asSkill: 'incomplete',
+      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door'],
+    });
+  });
+
+  it('judges each scenario against what fight should do', () => {
+    const judge = (name: string, obs: string) =>
+      runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local ok, line = Scenario.judge('${name}', ${obs})
+        return { ok = ok, line = line }
+      `) as { ok: boolean; line: string };
+    const done = `status = 'done', reason = 'no zombie within 6', secs = 4, alive = {}`;
+    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 1, hits = { 'standing' } }`).ok).toBe(true);
+    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 0, hits = {} }`).line).toMatch(
+      /^FAIL \(shots went off but none hit; fight done after 4 s/,
+    );
+    expect(judge('melee-walk', `{ ${done}, kind = 'melee', walked = true, meleeHits = 2, hits = { 'standing', 'standing' } }`).ok).toBe(true);
+    expect(judge('melee-walk', `{ ${done}, kind = 'melee', walked = false, meleeHits = 2, hits = { 'standing' } }`).line).toMatch(
+      /^FAIL \(did not walk up to the zombie;/,
+    );
+    const noWeapon = `status = 'failed', reason = 'no usable weapon (firearm: out of ammo; melee: no melee weapon)', secs = 0, hits = {}, alive = { standing = true }`;
+    expect(judge('emptygun', `{ ${noWeapon} }`).ok).toBe(true);
+    expect(judge('emptygun', `{ ${done}, hits = {} }`).ok).toBe(false);
+    expect(judge('downed-mixed', `{ ${done}, hits = { 'standing', 'downed' } }`).ok).toBe(true);
+    expect(judge('downed-mixed', `{ ${done}, hits = { 'downed', 'standing' } }`).line).toMatch(
+      /^FAIL \(hit the zombie on the ground before the standing one;/,
+    );
+    expect(
+      judge('downed-mixed', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, hits = { 'standing', 'downed' }, alive = { downed = true } }`).line,
+    ).toMatch(/^FAIL \(expected done;.*alive: downed\)$/);
+    expect(judge('downed-only', `{ ${done}, hits = { 'downed' } }`).ok).toBe(true);
+    expect(judge('downed-only', `{ ${done}, hits = {} }`).ok).toBe(false);
+    expect(judge('crawler', `{ ${done}, hits = { 'crawler', 'standing' } }`).ok).toBe(true);
+    expect(judge('crawler', `{ ${done}, hits = { 'standing', 'crawler' } }`).line).toMatch(
+      /^FAIL \(hit the standing zombie before the nearer crawler;/,
+    );
+    // tsk_15: crawler passed with the crawler still alive.
+    expect(judge('crawler', `{ status = 'done', reason = 'no zombie within 6', secs = 13, hits = { 'crawler', 'standing' }, alive = { crawler = true } }`).line).toMatch(
+      /^FAIL \(done while a zombie is still alive;.*alive: crawler\)$/,
+    );
+    expect(judge('stomp', `{ ${done}, stomps = 3, hits = {} }`).ok).toBe(true);
+    expect(judge('stomp', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, stomps = 0, hits = {}, alive = { downed = true } }`).line).toMatch(
+      /^FAIL \(never stomped;/,
+    );
+    const behind = `status = 'done', reason = 'no zombie within 6 that the player can see and reach (1 behind a wall, door or window)', secs = 0, alive = { standing = true }`;
+    expect(judge('door', `{ ${behind}, hits = {} }`).ok).toBe(true);
+    expect(judge('door', `{ ${behind}, hits = { 'standing' } }`).ok).toBe(false);
+  });
+
+  it('runs emptygun through Main.lua: spawns a marked zombie, runs fight, prints PASS, cleans up', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      HELD = nil
+      ${LOOP_FOR_KIT}
+      STEP(1000)                                   -- no scenario.txt at load
+      local wild = ZOMBIE(130, 130)                -- a zombie the scenario did not spawn
+      ACTION = nil
+      getFileReader = (function(orig)
+        return function(name, create)
+          if name == 'JevPlays/scenario.txt' then
+            if not SCENARIO then return nil end
+            local lines, i = {}, 0
+            for line in string.gmatch(SCENARIO, '[^\\n]+') do lines[#lines + 1] = line end
+            return { readLine = function() i = i + 1; return lines[i] end, close = function() end }
+          end
+          return orig(name, create)
+        end
+      end)(getFileReader)
+      SCENARIO = 'seq=7\\nname=emptygun\\n'
+      STEP(250)                                    -- read, set up and spawned in the same tick
+      local zombiesDuring = #ZOMBIES
+      for _ = 1, 20 do STEP(250) end
+      return { spawned = SPAWNED, lines = SCENARIO_LINES(), healed = HEALED, god = GOD,
+        left = #ZOMBIES, wildLeft = ZOMBIES[1] == wild, zombiesDuring = zombiesDuring, inv = NAMES(),
+        state = string.match(STATE, '"scenario":(%b{})') }
+    `) as {
+      spawned: { x: number; y: number; knocked: boolean }[];
+      lines: string[];
+      healed: number;
+      god: boolean;
+      left: number;
+      wildLeft: boolean;
+      zombiesDuring: number;
+      inv: string[];
+      state: string;
+    };
+    expect(out.spawned).toHaveLength(1);
+    // 5 tiles east of the player at 100.5,100.5, the way the player faces.
+    expect(out.spawned[0]).toMatchObject({ x: 105, y: 100, knocked: false });
+    expect(out.zombiesDuring).toBe(2);
+    expect(out.lines).toHaveLength(1);
+    expect(out.lines[0]).toMatch(/^\[JevPlays\] scenario emptygun: PASS \(fight failed after 0 s: no usable weapon/);
+    expect(out.healed).toBe(1);
+    expect(out.god).toBe(false);                   // back to how it was
+    expect(out.left).toBe(1);
+    expect(out.wildLeft).toBe(true);               // only marked zombies are removed
+    expect(out.inv).toEqual(['Base.BaseballBat']); // testkit clear took the revolver back
+    const state = JSON.parse(out.state) as { seq: number; lines: string[] };
+    expect(state.seq).toBe(7);
+    expect(state.lines[0]).toMatch(/^scenario emptygun: PASS/);
+  });
+
+  it('crawler: spawns a crawler and a standing zombie, records hits from OnWeaponHitCharacter in order', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local fightRun = { name = 'fight', status = 'running', startMs = 0, kind = 'melee', shots = 0 }
+      local reported, started = {}, 0
+      local ctx = { startSkill = function() started = started + 1; return fightRun end, stopSkill = function() end,
+        report = function(l) reported[#reported + 1] = l end }
+      NOW = 0
+      Scenario.start('crawler', 3, PLAYER, NOW, ctx)
+      Scenario.update(PLAYER, NOW, ctx)              -- set up: spawn
+      local crawler, standing = ZOMBIES[1], ZOMBIES[2]
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)   -- settled: fight starts
+      local bat = { __class = 'HandWeapon' }
+      function bat:isRanged() return false end
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, crawler, bat)
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, (function() local w = ZOMBIE(120, 120); w.__class = 'IsoZombie'; function w:getModData() return {} end; return w end)(), bat)  -- not spawned by the scenario
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, standing, bat)
+      crawler.dead, standing.dead = true, true
+      fightRun.status, fightRun.reason, fightRun.endMs = 'done', 'no zombie within 6', 5000
+      NOW = 5000; Scenario.update(PLAYER, NOW, ctx)
+      return { spawned = SPAWNED, started = started, reported = reported, roles = { crawler.modData.JevPlaysScenario,
+        standing.modData.JevPlaysScenario } }
+    `) as { spawned: { x: number; y: number; crawler: boolean; knocked: boolean }[]; started: number; reported: string[]; roles: string[] };
+    // Crawler 2.5 tiles east; standing 5 tiles at 45 degrees (south-east: +y is south).
+    expect(out.spawned).toEqual([
+      { x: 103, y: 100, crawler: true, knocked: false },
+      { x: 104, y: 104, crawler: false, knocked: false },
+    ]);
+    expect(out.roles).toEqual(['crawler', 'standing']);
+    expect(out.started).toBe(1);
+    expect(out.reported).toEqual([
+      'scenario crawler: PASS (fight done after 5 s: no zombie within 6; weapon melee; shots 0, shot hits 0, hits 2, stomps 0; first hit crawler; all dead)',
+    ]);
+  });
+
+  it('crawler: a zombie gone from the zombie list counts as dead; one still there and alive fails it', () => {
+    const run = (standingDies: boolean) => runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local fightRun = { name = 'fight', status = 'running', startMs = 0, kind = 'melee', shots = 0 }
+      local reported = {}
+      local ctx = { startSkill = function() return fightRun end, stopSkill = function() end,
+        report = function(l) reported[#reported + 1] = l end }
+      Scenario.start('crawler', 3, PLAYER, 0, ctx)
+      Scenario.update(PLAYER, 0, ctx)
+      local crawler, standing = ZOMBIES[1], ZOMBIES[2]
+      Scenario.update(PLAYER, 600, ctx)
+      local bat = { __class = 'HandWeapon' }
+      function bat:isRanged() return false end
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, crawler, bat)
+      FIRE_EVENT('OnWeaponHitCharacter', PLAYER, standing, bat)
+      crawler:removeFromSquare()                -- died: became a corpse, its old object never says dead
+      if ${standingDies} then standing.dead = true end
+      fightRun.status, fightRun.reason, fightRun.endMs = 'done', 'no zombie within 6', 5000
+      Scenario.update(PLAYER, 5000, ctx)
+      return reported
+    `) as string[];
+    expect(run(true)).toEqual([
+      'scenario crawler: PASS (fight done after 5 s: no zombie within 6; weapon melee; shots 0, shot hits 0, hits 2, stomps 0; first hit crawler; all dead)',
+    ]);
+    expect(run(false)[0]).toMatch(/^scenario crawler: FAIL \(done while a zombie is still alive;.*alive: standing\)$/);
+  });
+
+  it('all skips every scenario when the player carries a weapon of their own, and sums up', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local mine = { __class = 'HandWeapon', modData = {} }
+      function mine:getModData() return self.modData end
+      function mine:getDisplayName() return 'Axe' end
+      INV[#INV + 1] = mine
+      local reported = {}
+      local ctx = { startSkill = function() error('no fight should start') end, stopSkill = function() end,
+        report = function(l) reported[#reported + 1] = l end }
+      NOW = 0
+      Scenario.start('all', 1, PLAYER, NOW, ctx)
+      for _ = 1, 20 do NOW = NOW + 1000; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, running = Scenario.running(), spawned = #SPAWNED }
+    `) as { reported: string[]; running: boolean; spawned: number };
+    expect(out.spawned).toBe(0);
+    expect(out.running).toBe(false);
+    expect(out.reported).toHaveLength(9);
+    expect(out.reported[0]).toBe(
+      'scenario gun: SKIP (the player carries weapons testkit did not add (Axe): fight would use them; drop them or use another save)',
+    );
+    expect(out.reported[8]).toBe('scenario all: 0/0 PASS (8 skipped)');
+  });
+});
