@@ -1,16 +1,16 @@
 // Send one skill to the JevPlays mod by hand (M2):  npm run cmd -- flee
 // TEST ONLY:  npm run cmd -- testkit <kit>  puts test weapons in the inventory (testkit.ts).
-// TEST ONLY:  npm run cmd -- scenario <name>  spawns a fight situation and runs fight (scenario.ts).
+// TEST ONLY:  npm run cmd -- scenario <name> [times]  sets up a situation and runs a skill on it (scenario.ts).
 import 'dotenv/config';
 import { SKILLS, isSkill, sendCommand } from './action.js';
 import { ConfigError, loadConfig } from './config.js';
-import { SCENARIOS, isScenario, sendScenario } from './scenario.js';
+import { MAX_TIMES, SCENARIOS, isScenario, isTimes, sendScenario } from './scenario.js';
 import { KITS, isKit, sendTestkit } from './testkit.js';
 
 const USAGE = [
   `usage: npm run cmd -- <${SKILLS.join('|')}>`,
   `       npm run cmd -- testkit <${KITS.join('|')}>   (test only)`,
-  `       npm run cmd -- scenario <${SCENARIOS.join('|')}>   (test only)`,
+  `       npm run cmd -- scenario <${SCENARIOS.join('|')}> [times 1-${MAX_TIMES}]   (test only)`,
 ].join('\n');
 
 async function main() {
@@ -20,7 +20,8 @@ async function main() {
     mode === 'testkit'
       ? args.length === 2 && isKit(args[1]!)
       : mode === 'scenario'
-        ? args.length === 2 && isScenario(args[1]!)
+        ? (args.length === 2 || (args.length === 3 && args[1] !== 'all' && isTimes(Number(args[2])))) &&
+          isScenario(args[1]!)
         : args.length === 1 && isSkill(args[0]!);
   if (!valid) {
     console.error(USAGE);
@@ -45,8 +46,9 @@ async function main() {
     return;
   }
   if (mode === 'scenario') {
-    const cmd = await sendScenario(config.scenarioFile, args[1] as (typeof SCENARIOS)[number]);
-    console.log(`[cmd] seq=${cmd.seq} scenario=${cmd.name} -> ${config.scenarioFile}`);
+    const times = args.length === 3 ? Number(args[2]) : 1;
+    const cmd = await sendScenario(config.scenarioFile, args[1] as (typeof SCENARIOS)[number], times);
+    console.log(`[cmd] seq=${cmd.seq} scenario=${cmd.name}${cmd.times ? ` x${cmd.times}` : ''} -> ${config.scenarioFile}`);
     console.log('[cmd] the bridge prints "[JevPlays] scenario <name>: PASS/FAIL (...)" for each one.');
     return;
   }

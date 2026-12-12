@@ -44,7 +44,7 @@ local JevPlays = {
     scenario = nil,
 }
 
-local SCENARIO_MAX_LINES = 20
+local SCENARIO_MAX_LINES = 40
 
 local function logThrottled(key, now, msg)
     local last = JevPlays.lastErrorMs[key] or 0
@@ -165,7 +165,7 @@ local function readScenario(player, now)
     if not cmd then return end
     JevPlays.lastScenarioSeq = cmd.seq
     JevPlays.scenario = { seq = cmd.seq, lines = Json.array({}) }
-    Scenario.start(cmd.name, cmd.seq, player, now, scenarioCtx)
+    Scenario.start(cmd.name, cmd.seq, player, now, scenarioCtx, cmd.times)
 end
 
 local function onTick()

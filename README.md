@@ -171,28 +171,29 @@ npm run cmd -- testkit all     # 或 gun、emptygun、melee、clear
 - testkit 加的每樣東西都在 modData 做記號（`JevPlaysTestkit`），`clear` 只拿走有記號的，不碰你自己的東西。子彈盒拆開後變成的散裝子彈沒有記號，`clear` 不會拿走。
 - 結果在 `console.txt` 印一行 `[JevPlays] testkit: …`，例如 `[JevPlays] testkit: gun added M9 Pistol (16 rounds), Box of 9x19mm Rounds`；bridge 終端機也印同一行。
 
-## 測試用：一個指令跑一個 fight 情境（scenario）
+## 測試用：一個指令跑一個技能情境（scenario）
 
 **只給測試用。** scenario 不是技能：它不在技能清單裡，之後接 Jev 時 Jev 也選不到，只能從 bridge 的指令下。
 
-**它會在存檔裡生成殭屍。請用另一個存檔測**（例如新開一個 Muldraugh 遊戲），站在空曠、附近沒有其他殭屍的地方。背包裡不要帶自己的武器：fight 會用它們，scenario 會直接 `SKIP`。
+**它會在存檔裡生成殭屍。請用另一個存檔測**（例如新開一個 Muldraugh 遊戲），站在空曠、附近沒有其他殭屍的地方。背包裡不要帶自己的武器：fight 會用它們，fight 的 scenario 會直接 `SKIP`。
 
 bridge 開著的時候：
 
 ```bash
 cd bridge
-npm run cmd -- scenario all     # 或下面任何一個名稱
+npm run cmd -- scenario all       # 或下面任何一個名稱
+npm run cmd -- scenario flee 5    # 同一個情境連跑 5 次（1 到 20），最後印 `scenario flee x5: <PASS 數>/5 PASS`
 ```
 
 每個 scenario 依序：
-1. 清場：移除之前 scenario 生成的殭屍（有記號 `JevPlaysScenario` 的才移除），再 `testkit clear`；
+1. 清場：移除之前 scenario 生成的殭屍（有記號 `JevPlaysScenario`）和 10 格內其他活的殭屍，再 `testkit clear`；
 2. 角色回滿血，開 god mode（遊戲不允許時 console 會說，殭屍就會咬人）；
-3. 用 testkit 放武器；
+3. 用 testkit 放武器，或放食物、設飢餓口渴、放一個箱子；
 4. 用遊戲的 `addZombiesInOutfit`（爬行、倒地的參數）在角色附近生成殭屍，位置要是空的、跟角色之間沒有牆；
-5. 下 `fight`，等它 `done` 或 `failed`，最多 30 秒；
+5. 下那個情境的技能，等它 `done` 或 `failed`，最多 30 秒（loot 40 秒，eat／drink 70 秒；idle 跑滿 10 秒就判）；
 6. 印一行 `[JevPlays] scenario <名稱>: PASS/FAIL (<原因>; <看到的事>)`，bridge 終端機也印同一行。
 
-結束後移除還活著的、有記號的殭屍，`testkit clear`，god mode 回到原來的狀態。死掉的殭屍屍體會留下。
+結束後移除還活著的、有記號的殭屍和 scenario 放的箱子，`testkit clear`（scenario 放的食物、水、箱子裡的東西都有 testkit 記號，拿進背包的也會收走），god mode 回到原來的狀態。死掉的殭屍屍體會留下。飢餓口渴不會調回去。
 
 | 名稱 | 武器 | 殭屍 | PASS 的條件 |
 | --- | --- | --- | --- |
@@ -204,6 +205,11 @@ npm run cmd -- scenario all     # 或下面任何一個名稱
 | `crawler` | 球棒 | 爬行的 2.5 格，站著的 5 格 | 第一下打爬行的 |
 | `stomp` | 只有手槍 | 倒地的，2 格 | 有踩，沒開槍，它死了，`done` |
 | `door` | 球棒 | 5 格內找一扇門關上，殭屍在門後 | 沒攻擊它，它還活著，`done`。附近沒有門就 `SKIP` |
+| `flee` | | 站著的 3 隻：3 格，4 格（左右各偏 40 度） | 下 `flee`：`done`，離原地至少 8 格，最近的殭屍比開始時遠，沒被咬 |
+| `loot` | | 沒有；3 格外放一個木箱，裝蘋果、水瓶、球棒、破布條 | 下 `loot`：`done`，有走過去，蘋果、水瓶、球棒進背包，破布條留在箱子裡。跑的時候附近其他容器先當作搜過，結束後還原 |
+| `eat` | 背包放一顆蘋果 | 沒有；飢餓設 0.5、口渴 0.05 | 下 `eat`：選了吃（不是喝），`done`，飢餓至少降 0.05 |
+| `drink` | 背包放一瓶水 | 沒有；飢餓 0.05、口渴 0.5 | 下 `eat`：選了喝，`done`，口渴至少降 0.05 |
+| `idle` | | 沒有 | 下 `wait`，跑 10 秒：沒自己結束、角色移動不到 0.5 格、沒排任何動作 |
 | `all` | | | 依序跑上面全部，最後印 `scenario all: <PASS 數>/<跑的數> PASS` |
 
 - 指令寫進 `Zomboid/Lua/JevPlays/scenario.txt`（寫法跟 `testkit.txt` 一樣）。存檔載入前就在的 `scenario.txt` 不會執行。新的 scenario 會停掉正在跑的。

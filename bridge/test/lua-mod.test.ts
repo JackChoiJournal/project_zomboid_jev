@@ -2217,12 +2217,33 @@ describe('Scenario.lua (test only)', () => {
         return { a = a, cut = cut, bad = bad, stale = stale, asSkill = asSkill, names = names }
       `),
     ).toEqual({
-      a: { seq: 9, name: 'downed-mixed' },
+      a: { seq: 9, name: 'downed-mixed', times: 1 },
       cut: 'incomplete',
       bad: 'incomplete',
       stale: 'stale',
       asSkill: 'incomplete',
-      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door'],
+      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door',
+        'flee', 'loot', 'eat', 'drink', 'idle'],
+    });
+  });
+
+  it('reads times from scenario.txt (tsk_21): 1 to 20, 1 when left out, and all runs once', () => {
+    expect(
+      runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local five = Scenario.parse('seq=9\\ntimes=5\\nname=flee\\n', nil)
+        local all = Scenario.parse('seq=9\\ntimes=5\\nname=all\\n', nil)
+        local _, zero = Scenario.parse('seq=9\\ntimes=0\\nname=flee\\n', nil)
+        local _, many = Scenario.parse('seq=9\\ntimes=21\\nname=flee\\n', nil)
+        local _, word = Scenario.parse('seq=9\\ntimes=five\\nname=flee\\n', nil)
+        return { five = five, all = all, zero = zero, many = many, word = word }
+      `),
+    ).toEqual({
+      five: { seq: 9, name: 'flee', times: 5 },
+      all: { seq: 9, name: 'all', times: 1 },
+      zero: 'incomplete',
+      many: 'incomplete',
+      word: 'incomplete',
     });
   });
 
@@ -2492,6 +2513,234 @@ describe('Scenario.lua (test only)', () => {
     expect(run(false)[0]).toMatch(/^scenario crawler: FAIL \(done while a zombie is still alive;.*alive: standing\)$/);
   });
 
+  // tsk_21: the other skills. OTHER_WORLD adds what their set-ups touch: stats, items with a full
+  // type, the action queue, and a crate (IsoObject) with its own container.
+  const OTHER_WORLD = String.raw`
+    STATS = { hunger = 0.1, thirst = 0.1 }
+    function PLAYER:getStats()
+      return {
+        get = function(_, e) if e == CharacterStat.HUNGER then return STATS.hunger end return STATS.thirst end,
+        set = function(_, e, v) if e == CharacterStat.HUNGER then STATS.hunger = v else STATS.thirst = v end end,
+      }
+    end
+    BITES = 0
+    function PLAYER:getBodyDamage()
+      return { RestoreToFullHealth = function() end, getNumPartsBitten = function() return BITES end }
+    end
+    local addItem = CONTAINER.AddItem
+    CONTAINER.AddItem = function(c, fullType)
+      local it = addItem(c, fullType)
+      if it then function it:getFullType() return self.fullType end end
+      return it
+    end
+    QUEUE = {}
+    ISTimedActionQueue = ISTimedActionQueue or {}
+    ISTimedActionQueue.getTimedActionQueue = function() return { queue = QUEUE } end
+    function MARKED()
+      local n = 0
+      for _, it in ipairs(INV) do if it.modData and it.modData.JevPlaysTestkit then n = n + 1 end end
+      return n
+    end
+    CRATES = {}
+    IsoObject = { new = function(sq, sprite)
+      local items = {}
+      local box = {
+        explored = false,
+        setExplored = function(self, v) self.explored = v end,
+        AddItem = function(_, fullType)
+          local it = { fullType = fullType, modData = {} }
+          function it:getModData() return self.modData end
+          function it:getFullType() return self.fullType end
+          function it:getDisplayName() return self.fullType end
+          items[#items + 1] = it
+          return it
+        end,
+        getAllEvalRecurse = function(_, f)
+          local out = {}
+          for _, it in ipairs(items) do if f(it) then out[#out + 1] = it end end
+          return LIST(out)
+        end,
+      }
+      local obj = { sprite = sprite, square = sq, box = box, items = items }
+      function obj:getContainer() return self.box end
+      CRATES[#CRATES + 1] = obj
+      return obj
+    end }
+    local square = SQUARE
+    SQUARE = function(x, y)
+      local s = square(x, y)
+      function s:getZ() return 0 end
+      function s:AddTileObject(o) self.added = o end
+      function s:getObjects() return { indexOf = function() return 0 end } end
+      function s:transmitRemoveItemFromSquare(o) o.removed = true end
+      return s
+    end
+    local Scenario = require('JevPlays/Scenario')
+    function RUN(name, times, skill)
+      local reported, started = {}, {}
+      local ctx = { startSkill = function(n) started[#started + 1] = n; SKILL = skill(n); return SKILL end,
+        stopSkill = function() end, report = function(l) reported[#reported + 1] = l end }
+      NOW = 0
+      Scenario.start(name, 1, PLAYER, NOW, ctx, times)
+      return reported, started, ctx
+    end
+  `;
+
+  it('judges flee, loot, eat, drink and idle on what was seen', () => {
+    const judge = (name: string, obs: string) =>
+      runLua(`
+        local Scenario = require('JevPlays/Scenario')
+        local ok, line = Scenario.judge('${name}', ${obs})
+        return { ok = ok, line = line }
+      `) as { ok: boolean; line: string };
+    const fled = `skill = 'flee', status = 'done', reason = 'arrived', secs = 5, moved = 12, nearStart = 3, nearEnd = 9, bitten = 0`;
+    expect(judge('flee', `{ ${fled} }`).ok).toBe(true);
+    expect(judge('flee', `{ ${fled}, moved = 5 }`).line).toMatch(/^FAIL \(moved less than 8 tiles;/);
+    expect(judge('flee', `{ ${fled}, nearEnd = 2 }`).line).toMatch(/^FAIL \(the zombies are no farther away;/);
+    expect(judge('flee', `{ ${fled}, bitten = 1 }`).line).toMatch(/^FAIL \(bitten while fleeing;/);
+    expect(judge('flee', `{ ${fled}, status = 'failed' }`).line).toMatch(/^FAIL \(expected done;/);
+    const looted = `skill = 'loot', status = 'done', reason = 'took 3 item(s)', secs = 4, walked = true,
+      taken = { 'Base.Apple', 'Base.BaseballBat', 'Base.WaterBottle' }, left = { 'Base.RippedSheets' }`;
+    expect(judge('loot', `{ ${looted} }`).ok).toBe(true);
+    expect(judge('loot', `{ ${looted}, walked = false }`).line).toMatch(/^FAIL \(did not walk to the crate;/);
+    expect(judge('loot', `{ ${looted}, taken = { 'Base.Apple' } }`).line).toMatch(/^FAIL \(did not take Base.WaterBottle;/);
+    expect(judge('loot', `{ ${looted}, taken = { 'Base.Apple', 'Base.BaseballBat', 'Base.WaterBottle', 'Base.RippedSheets' } }`).line)
+      .toMatch(/^FAIL \(took Base.RippedSheets, which loot does not want;/);
+    const ate = `skill = 'eat', status = 'done', reason = 'eat finished', secs = 9, kind = 'eat', item = 'Apple', hungerStart = 0.5, hungerEnd = 0.34, thirstStart = 0.05, thirstEnd = 0.02`;
+    expect(judge('eat', `{ ${ate} }`).ok).toBe(true);
+    expect(judge('eat', `{ ${ate}, hungerEnd = 0.48 }`).line).toMatch(/^FAIL \(hunger did not go down;/);
+    expect(judge('eat', `{ ${ate}, kind = 'drink' }`).line).toMatch(/^FAIL \(expected to eat, not drink;/);
+    const drank = `skill = 'eat', status = 'done', reason = 'drink finished', secs = 9, kind = 'drink', hungerStart = 0.05, hungerEnd = 0.05, thirstStart = 0.5, thirstEnd = 0.1`;
+    expect(judge('drink', `{ ${drank} }`).ok).toBe(true);
+    expect(judge('drink', `{ ${drank}, thirstEnd = 0.49 }`).line).toMatch(/^FAIL \(thirst did not go down;/);
+    const idled = `skill = 'wait', status = 'running', reason = nil, secs = 10, moved = 0.1, queued = 0`;
+    expect(judge('idle', `{ ${idled} }`).line).toMatch(/^PASS \(wait running after 10 s: nil; moved 0.1 tiles\)$/);
+    expect(judge('idle', `{ ${idled}, moved = 2 }`).line).toMatch(/^FAIL \(the player moved;/);
+    expect(judge('idle', `{ ${idled}, queued = 1 }`).line).toMatch(/^FAIL \(actions were queued;/);
+    expect(judge('idle', `{ ${idled}, status = 'done' }`).line).toMatch(/^FAIL \(wait ended by itself/);
+  });
+
+  it('flee: spawns three standing zombies, runs flee, and measures how far the player got', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local reported, started, ctx = RUN('flee', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)                 -- set up: spawn
+      local spawned = #SPAWNED
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)      -- flee starts
+      PLAYER.x = PLAYER.x - 12                          -- ran 12 tiles west, the zombies stay
+      SKILL.status, SKILL.reason, SKILL.endMs = 'done', 'arrived', 5600
+      NOW = 5600; Scenario.update(PLAYER, NOW, ctx)
+      return { spawned = spawned, started = started, reported = reported }
+    `) as { spawned: number; started: string[]; reported: string[] };
+    expect(out.spawned).toBe(3);
+    expect(out.started).toEqual(['flee']);
+    expect(out.reported).toHaveLength(1);
+    expect(out.reported[0]).toMatch(/^scenario flee: PASS \(flee done after 5 s: arrived; moved 12\.0 tiles; nearest zombie 3\.0 -> 15\.0 tiles; bitten 0\)$/);
+  });
+
+  it('loot: places a crate 3 tiles off with marked items, hides other containers, removes the crate after', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local State = require('JevPlays/State')
+      State.findContainers = function() return { { key = 'other' }, { key = '103,100,0,0,0' } } end
+      local reported, started, ctx = RUN('loot', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      local crate = CRATES[1]
+      local hiddenDuring = State.lootedContainers['other'] == true
+      local crateFree = State.lootedContainers['103,100,0,0,0'] == nil
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      SKILL.walk = {}
+      -- loot moves the wanted items into the inventory
+      for i = #crate.items, 1, -1 do
+        local it = crate.items[i]
+        if it.fullType ~= 'Base.RippedSheets' then
+          table.remove(crate.items, i)
+          local got = CONTAINER:AddItem(it.fullType); got.modData = it.modData
+        end
+      end
+      SKILL.status, SKILL.reason, SKILL.endMs = 'done', 'took 3 item(s)', 4600
+      NOW = 4600; Scenario.update(PLAYER, NOW, ctx)
+      NOW = 6000; Scenario.update(PLAYER, NOW, ctx)       -- the queue is empty: clean up
+      return { reported = reported, sprite = crate.sprite, explored = crate.box.explored,
+        x = crate.square.x, y = crate.square.y, removed = crate.removed == true, hiddenDuring = hiddenDuring,
+        crateFree = crateFree, hiddenAfter = State.lootedContainers['other'] == true, inv = MARKED() }
+    `) as Record<string, unknown> & { reported: string[] };
+    expect(out).toMatchObject({ sprite: 'carpentry_01_19', explored: true, x: 103, y: 100, removed: true,
+      hiddenDuring: true, crateFree: true, hiddenAfter: false, inv: 0 });
+    expect(out.reported[0]).toBe(
+      'scenario loot: PASS (loot done after 4 s: took 3 item(s); moved 0.0 tiles; took Base.Apple, Base.BaseballBat, Base.WaterBottle; left Base.RippedSheets)',
+    );
+  });
+
+  it('eat and drink: set hunger and thirst, put the food in the inventory, and read the drop', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local function run(name)
+        local reported, _, ctx = RUN(name, 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+        Scenario.update(PLAYER, NOW, ctx)
+        local set = { hunger = STATS.hunger, thirst = STATS.thirst, item = INV[#INV] and INV[#INV].fullType }
+        NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+        if name == 'eat' then STATS.hunger = STATS.hunger - 0.16 else STATS.thirst = STATS.thirst - 0.4 end
+        SKILL.status, SKILL.reason, SKILL.endMs = 'done', 'x finished', 9600
+        SKILL.kind, SKILL.itemName = name, set.item
+        NOW = 9600; Scenario.update(PLAYER, NOW, ctx)
+        NOW = 11000; Scenario.update(PLAYER, NOW, ctx)
+        set.line, set.left = reported[1], MARKED()
+        return set
+      end
+      return { eat = run('eat'), drink = run('drink') }
+    `) as Record<string, { hunger: number; thirst: number; item: string; line: string; left: number }>;
+    expect(out.eat).toMatchObject({ hunger: 0.5, thirst: 0.05, item: 'Base.Apple', left: 0 });
+    expect(out.eat!.line).toMatch(/^scenario eat: PASS \(eat done after 9 s: x finished; moved 0\.0 tiles; eat Base\.Apple; hunger 0\.50 -> 0\.34; thirst 0\.05 -> 0\.05\)$/);
+    expect(out.drink).toMatchObject({ hunger: 0.05, thirst: 0.5, item: 'Base.WaterBottle', left: 0 });
+    expect(out.drink!.line).toMatch(/^scenario drink: PASS \(eat done after 9 s: x finished; moved 0\.0 tiles; drink Base\.WaterBottle;/);
+  });
+
+  it('idle: runs wait for 10 s, then judges it still running, the player where it stood', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local reported, started, ctx = RUN('idle', 1, function(n) return { name = n, status = 'running', startMs = 0 } end)
+      Scenario.update(PLAYER, NOW, ctx)
+      NOW = 600; Scenario.update(PLAYER, NOW, ctx)
+      NOW = 9000; Scenario.update(PLAYER, NOW, ctx)
+      local early = #reported
+      NOW = 10700; Scenario.update(PLAYER, NOW, ctx)
+      return { started = started, early = early, reported = reported }
+    `) as { started: string[]; early: number; reported: string[] };
+    expect(out.started).toEqual(['wait']);
+    expect(out.early).toBe(0);
+    expect(out.reported).toEqual(['scenario idle: PASS (wait running after 10 s: nil; moved 0.0 tiles)']);
+  });
+
+  it('repeat: runs one scenario 5 times, numbers each run and sums up N/5 PASS', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      ${OTHER_WORLD}
+      local n = 0
+      local reported, started, ctx = RUN('idle', 5, function(name)
+        n = n + 1
+        return { name = name, status = n == 3 and 'done' or 'running', reason = n == 3 and 'odd' or nil, startMs = NOW }
+      end)
+      for _ = 1, 200 do NOW = NOW + 500; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, running = Scenario.running(), started = #started }
+    `) as { reported: string[]; running: boolean; started: number };
+    expect(out.running).toBe(false);
+    expect(out.started).toBe(5);
+    expect(out.reported).toHaveLength(6);
+    expect(out.reported[0]).toMatch(/^scenario idle \(1\/5\): PASS/);
+    expect(out.reported[2]).toMatch(/^scenario idle \(3\/5\): FAIL \(wait ended by itself \(done\);/);
+    expect(out.reported[5]).toBe('scenario idle x5: 4/5 PASS');
+  });
+
   it('all skips every scenario when the player carries a weapon of their own, and sums up', () => {
     const out = runLua(`
       ${KIT_INV}
@@ -2502,19 +2751,26 @@ describe('Scenario.lua (test only)', () => {
       function mine:getDisplayName() return 'Axe' end
       INV[#INV + 1] = mine
       local reported = {}
-      local ctx = { startSkill = function() error('no fight should start') end, stopSkill = function() end,
+      local started = {}
+      local ctx = { startSkill = function(name)
+          if name == 'fight' then error('no fight should start') end
+          started[#started + 1] = name
+          return { name = name, status = 'failed', reason = 'test', startMs = NOW, endMs = NOW }
+        end, stopSkill = function() end,
         report = function(l) reported[#reported + 1] = l end }
       NOW = 0
       Scenario.start('all', 1, PLAYER, NOW, ctx)
-      for _ = 1, 20 do NOW = NOW + 1000; Scenario.update(PLAYER, NOW, ctx) end
-      return { reported = reported, running = Scenario.running(), spawned = #SPAWNED }
-    `) as { reported: string[]; running: boolean; spawned: number };
-    expect(out.spawned).toBe(0);
+      for _ = 1, 60 do NOW = NOW + 1000; Scenario.update(PLAYER, NOW, ctx) end
+      return { reported = reported, running = Scenario.running(), started = started }
+    `) as { reported: string[]; running: boolean; started: string[] };
     expect(out.running).toBe(false);
-    expect(out.reported).toHaveLength(9);
+    expect(out.reported).toHaveLength(14);
     expect(out.reported[0]).toBe(
       'scenario gun: SKIP (the player carries weapons testkit did not add (Axe): fight would use them; drop them or use another save)',
     );
-    expect(out.reported[8]).toBe('scenario all: 0/0 PASS (8 skipped)');
+    // Only fight cares about the player's own weapons: the other skills still run.
+    expect(out.reported.slice(0, 8).every((l) => l.includes(': SKIP ('))).toBe(true);
+    expect(out.reported.slice(8, 13).some((l) => l.includes(': SKIP ('))).toBe(false);
+    expect(out.reported[13]).toBe('scenario all: 0/5 PASS (8 skipped)');
   });
 });

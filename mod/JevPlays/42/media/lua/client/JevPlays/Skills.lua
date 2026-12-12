@@ -1462,7 +1462,7 @@ function eat.start(run, player)
         run.action = ISEatFoodAction:new(player, item, 1)
     end
     ISTimedActionQueue.add(run.action)
-    run.kind = kind
+    run.kind, run.itemName = kind, item:getDisplayName()
     log('eat: ' .. kind .. ' ' .. item:getDisplayName())
 end
 

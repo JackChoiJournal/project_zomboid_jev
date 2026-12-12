@@ -1,6 +1,8 @@
--- TEST ONLY. Sets up a fight situation and runs fight on it, then says whether fight did what it
--- should. The bridge writes Zomboid/Lua/JevPlays/scenario.txt (`npm run cmd -- scenario <name>`):
+-- TEST ONLY. Sets up a situation for a skill (fight, flee, loot, eat, wait), runs the skill on it,
+-- then says whether the skill did what it should. The bridge writes Zomboid/Lua/JevPlays/scenario.txt
+-- (`npm run cmd -- scenario <name> [times]`):
 --   seq=1765467000123
+--   times=5            (optional: run the scenario this many times and say "N/5 PASS")
 --   name=downed-mixed
 -- This is not a skill: it is not in Action.SKILLS and never reaches the skill list Jev picks from.
 --
@@ -11,7 +13,8 @@
 --   3. testkit puts the scenario's weapons in the inventory;
 --   4. spawn the scenario's zombies near the player with the game's addZombiesInOutfit
 --      (LuaManager.GlobalObject: crawler and knocked-down flags), each marked with its role;
---   5. start fight, wait until it is done or failed (30 s at most);
+--      (or, for the other skills, prepare what the skill needs: a crate, hunger, food);
+--   5. start the skill, wait until it is done or failed (30 s at most, or the scenario's own time);
 --   6. print "[JevPlays] scenario <name>: PASS/FAIL (<reason>)".
 -- `all` runs every scenario in order and ends with "[JevPlays] scenario all: <n>/<m> PASS".
 -- Afterwards the marked zombies still standing are removed and testkit clear runs again.
@@ -20,6 +23,8 @@ local Action = require('JevPlays/Action')
 local TestKit = require('JevPlays/TestKit')
 local Skills = require('JevPlays/Skills')
 
+local State = require('JevPlays/State')
+
 local Scenario = {}
 
 Scenario.FILE = 'JevPlays/scenario.txt'
@@ -27,6 +32,7 @@ Scenario.MARK = 'JevPlaysScenario'
 Scenario.WAIT_MS = 30000     -- longest wait for fight to end
 Scenario.SETTLE_MS = 500     -- after spawning, before fight starts: the zombies are in the cell
 Scenario.GAP_MS = 1000       -- between two scenarios of `all`
+Scenario.MAX_TIMES = 20      -- most runs one `scenario <name> <times>` asks for
 
 -- dist: tiles from the player; turn: degrees off the scenario's direction; kind: standing,
 -- downed (knocked down) or crawler. kit: the testkit kit. door: a zombie behind a closed door.
@@ -49,7 +55,31 @@ local LIST = {
     -- Only a gun: a zombie on the ground is still stomped.
     { name = 'stomp', kit = 'gun', zombies = { { role = 'downed', kind = 'downed', dist = 2 } } },
     { name = 'door', kit = 'melee', door = true },
+    -- The other M2 skills (tsk_21). skill: the skill run instead of fight; waitMs: its longest wait;
+    -- runFor: stop the skill after this long and judge it then (wait never ends by itself).
+    { name = 'flee', skill = 'flee', zombies = {
+        { role = 'standing', kind = 'standing', dist = 3 },
+        { role = 'standing', kind = 'standing', dist = 4, turn = 40 },
+        { role = 'standing', kind = 'standing', dist = 4, turn = -40 },
+    } },
+    { name = 'loot', skill = 'loot', crate = true, waitMs = 40000 },
+    { name = 'eat', skill = 'eat', needs = { hunger = 0.5, thirst = 0.05 }, items = { 'Base.Apple' }, waitMs = 70000 },
+    { name = 'drink', skill = 'eat', needs = { hunger = 0.05, thirst = 0.5 }, items = { 'Base.WaterBottle' }, waitMs = 70000 },
+    { name = 'idle', skill = 'wait', runFor = 10000 },
 }
+
+-- What the loot crate holds: loot takes food, drinks and melee weapons, and leaves the rest.
+Scenario.CRATE_ITEMS = {
+    { type = 'Base.Apple', wanted = true },
+    { type = 'Base.WaterBottle', wanted = true },
+    { type = 'Base.BaseballBat', wanted = true },
+    { type = 'Base.RippedSheets', wanted = false },
+}
+Scenario.CRATE_SPRITE = 'carpentry_01_19'   -- a wooden crate (the game's own debug scenarios use it)
+Scenario.CRATE_DIST = 3
+Scenario.FLEE_MIN_MOVED = 8   -- tiles the player must end up from where it stood
+Scenario.IDLE_MAX_MOVED = 0.5 -- tiles the player may drift while idle
+Scenario.NEED_MIN_DROP = 0.05 -- how much hunger (eat) or thirst (drink) must go down
 Scenario.LIST = LIST
 
 -- No name is a prefix of another, so a cut-off name line never reads as a different scenario.
@@ -60,15 +90,22 @@ for _, s in ipairs(LIST) do
     BY_NAME[s.name] = s
 end
 
---- Parse scenario.txt. Returns { seq = n, name = name }, or nil and 'incomplete' or 'stale'.
+--- Parse scenario.txt. Returns { seq = n, name = name, times = n }, or nil and 'incomplete' or
+--- 'stale'. times is 1 when the file has none; `all` runs once whatever it says.
 function Scenario.parse(text, lastSeq)
     if type(text) ~= 'string' or text == '' then return nil, 'incomplete' end
     local values = Action.values(text)
     local seq = values.seq and string.match(values.seq, '^%d+$') and tonumber(values.seq)
     local name = values.name
     if not seq or seq <= 0 or not name or not Scenario.NAMES[name] then return nil, 'incomplete' end
+    local times = 1
+    if values.times then
+        times = string.match(values.times, '^%d+$') and tonumber(values.times)
+        if not times or times < 1 or times > Scenario.MAX_TIMES then return nil, 'incomplete' end
+    end
+    if name == 'all' then times = 1 end
     if lastSeq and seq <= lastSeq then return nil, 'stale' end
-    return { seq = seq, name = name }
+    return { seq = seq, name = name, times = times }
 end
 
 function Scenario.readFile()
@@ -87,7 +124,26 @@ local function count(t)
 end
 
 local function facts(obs)
-    local parts = { string.format('fight %s after %d s: %s', tostring(obs.status), obs.secs or 0, tostring(obs.reason)) }
+    local skill = obs.skill or 'fight'
+    local parts = { string.format('%s %s after %d s: %s', skill, tostring(obs.status), obs.secs or 0, tostring(obs.reason)) }
+    if skill ~= 'fight' then
+        if obs.moved then parts[#parts + 1] = string.format('moved %.1f tiles', obs.moved) end
+        if obs.nearStart and obs.nearEnd then
+            parts[#parts + 1] = string.format('nearest zombie %.1f -> %.1f tiles', obs.nearStart, obs.nearEnd)
+        end
+        if obs.bitten then parts[#parts + 1] = 'bitten ' .. obs.bitten end
+        if obs.taken then parts[#parts + 1] = 'took ' .. (#obs.taken > 0 and table.concat(obs.taken, ', ') or 'nothing') end
+        if obs.left then parts[#parts + 1] = 'left ' .. (#obs.left > 0 and table.concat(obs.left, ', ') or 'nothing') end
+        if obs.kind then parts[#parts + 1] = obs.kind .. (obs.item and (' ' .. obs.item) or '') end
+        if obs.hungerStart and obs.hungerEnd then
+            parts[#parts + 1] = string.format('hunger %.2f -> %.2f', obs.hungerStart, obs.hungerEnd)
+        end
+        if obs.thirstStart and obs.thirstEnd then
+            parts[#parts + 1] = string.format('thirst %.2f -> %.2f', obs.thirstStart, obs.thirstEnd)
+        end
+        if obs.queued and obs.queued > 0 then parts[#parts + 1] = 'actions queued ' .. obs.queued end
+        return table.concat(parts, '; ')
+    end
     if obs.kind then parts[#parts + 1] = 'weapon ' .. obs.kind end
     parts[#parts + 1] = string.format('shots %d, shot hits %d, hits %d, stomps %d', obs.shots or 0,
         obs.shotHits or 0, #(obs.hits or {}), obs.stomps or 0)
@@ -157,6 +213,47 @@ local EXPECT = {
         if #(o.hits or {}) > 0 or (o.shots or 0) > 0 then return 'attacked the zombie behind the door' end
         if o.status ~= 'done' then return 'expected done' end
         if count(o.alive) == 0 then return 'the zombie behind the door died' end
+    end,
+    -- Ran away: done (arrived 10-15 tiles off, or no zombie within 20), at least FLEE_MIN_MOVED
+    -- tiles from where it stood, the zombies farther than at the start, and no new bite.
+    flee = function(o)
+        if o.status ~= 'done' then return 'expected done' end
+        if (o.moved or 0) < Scenario.FLEE_MIN_MOVED then
+            return string.format('moved less than %d tiles', Scenario.FLEE_MIN_MOVED)
+        end
+        if o.nearStart and o.nearEnd and o.nearEnd <= o.nearStart then return 'the zombies are no farther away' end
+        if (o.bitten or 0) > 0 then return 'bitten while fleeing' end
+    end,
+    -- Walked to the crate, took every wanted item and left the rest.
+    loot = function(o)
+        if o.status ~= 'done' then return 'expected done' end
+        if not o.walked then return 'did not walk to the crate' end
+        local taken = {}
+        for _, t in ipairs(o.taken or {}) do taken[t] = true end
+        for _, e in ipairs(Scenario.CRATE_ITEMS) do
+            if e.wanted and not taken[e.type] then return 'did not take ' .. e.type end
+            if not e.wanted and taken[e.type] then return 'took ' .. e.type .. ', which loot does not want' end
+        end
+    end,
+    eat = function(o)
+        if o.status ~= 'done' then return 'expected done' end
+        if o.kind ~= 'eat' then return 'expected to eat, not ' .. tostring(o.kind) end
+        if not (o.hungerStart and o.hungerEnd) or o.hungerStart - o.hungerEnd < Scenario.NEED_MIN_DROP then
+            return 'hunger did not go down'
+        end
+    end,
+    drink = function(o)
+        if o.status ~= 'done' then return 'expected done' end
+        if o.kind ~= 'drink' then return 'expected to drink, not ' .. tostring(o.kind) end
+        if not (o.thirstStart and o.thirstEnd) or o.thirstStart - o.thirstEnd < Scenario.NEED_MIN_DROP then
+            return 'thirst did not go down'
+        end
+    end,
+    -- Stood still for the whole time: wait never ends by itself, queues nothing, moves nowhere.
+    idle = function(o)
+        if o.status ~= 'running' then return 'wait ended by itself (' .. tostring(o.status) .. ')' end
+        if (o.moved or 0) > Scenario.IDLE_MAX_MOVED then return 'the player moved' end
+        if (o.queued or 0) > 0 then return 'actions were queued' end
     end,
 }
 Scenario.EXPECT = EXPECT
@@ -335,6 +432,131 @@ local function setGod(player, on)
     return ok and yes == true
 end
 
+-- Items the scenario adds (food, drink, crate contents) carry testkit's mark, so testkit clear
+-- takes back whatever of them ends up in the inventory.
+local function addMarked(container, fullType)
+    local item = container:AddItem(fullType)
+    if not item then error('the game has no item ' .. fullType) end
+    item:getModData()[TestKit.MARK] = true
+    return item
+end
+
+-- The crate the loot scenario placed: { object, square, key } while it stands.
+local crate = nil
+
+local function removeCrate()
+    if not crate then return false end
+    local c = crate
+    crate = nil
+    local ok = pcall(function() c.square:transmitRemoveItemFromSquare(c.object) end)
+    if not ok then pcall(function() c.square:RemoveTileObject(c.object) end) end
+    return true
+end
+Scenario.removeCrate = removeCrate
+
+-- Containers loot would otherwise pick before the crate: marked looted while the scenario runs,
+-- put back afterwards (State.lootedContainers is the session's memory of looted containers).
+local hidden = nil
+
+local function unhideContainers()
+    if not hidden then return end
+    for key in pairs(hidden) do State.lootedContainers[key] = nil end
+    hidden = nil
+end
+
+local function hideOtherContainers(player, crateKey)
+    unhideContainers()
+    hidden = {}
+    for _, c in ipairs(State.findContainers(player)) do
+        if c.key ~= crateKey and not State.lootedContainers[c.key] then
+            State.lootedContainers[c.key] = true
+            hidden[c.key] = true
+        end
+    end
+end
+
+--- A free square CRATE_DIST tiles off in a clear line, with a free square beside it to stand on.
+local function crateSquare(player)
+    local sets = placeZombies(player, { { dist = Scenario.CRATE_DIST } })
+    for _, set in ipairs(sets) do
+        local sq = getCell():getGridSquare(set[1].x, set[1].y, set[1].z)
+        if sq then return sq end
+    end
+    return nil
+end
+
+--- loot: place a crate with CRATE_ITEMS in it. Returns nil, or why it cannot run.
+local function placeCrate(run, player)
+    removeCrate()
+    local sq = crateSquare(player)
+    if not sq then return 'no free square in a clear line for the crate' end
+    local obj = IsoObject.new(sq, Scenario.CRATE_SPRITE, nil, false)
+    sq:AddTileObject(obj)
+    crate = { object = obj, square = sq }
+    local container = obj:getContainer()
+    if not container then
+        pcall(function() obj:createContainersFromSpriteProperties() end)
+        container = obj:getContainer()
+    end
+    if not container then return 'the crate ' .. Scenario.CRATE_SPRITE .. ' has no container' end
+    container:setExplored(true)   -- or the game would fill it with its own loot when opened
+    for _, e in ipairs(Scenario.CRATE_ITEMS) do addMarked(container, e.type) end
+    local index = sq:getObjects():indexOf(obj)
+    local key = State.containerKey(sq:getX(), sq:getY(), sq:getZ(), index, 0)
+    crate.key = key
+    State.lootedContainers[key] = nil
+    Skills.unreachable[key] = nil
+    hideOtherContainers(player, key)
+    log(string.format('scenario %s: placed a crate at %d,%d with %d items', run.def.name, sq:getX(), sq:getY(),
+        #Scenario.CRATE_ITEMS))
+end
+
+local function setNeeds(player, needs)
+    local stats = player:getStats()
+    stats:set(CharacterStat.HUNGER, needs.hunger)
+    stats:set(CharacterStat.THIRST, needs.thirst)
+end
+
+local function bitten(player)
+    local ok, n = pcall(function() return player:getBodyDamage():getNumPartsBitten() end)
+    return ok and n or 0
+end
+
+local function nearestMarked(run, player)
+    local best
+    for _, z in ipairs(run.zombies or {}) do
+        local ok, d = pcall(function()
+            if z.zombie:isDead() then return nil end
+            local dx, dy = z.zombie:getX() - player:getX(), z.zombie:getY() - player:getY()
+            return math.sqrt(dx * dx + dy * dy)
+        end)
+        if ok and d and (not best or d < best) then best = d end
+    end
+    return best
+end
+
+local function marked(container)
+    local out = {}
+    local ok = pcall(function()
+        local items = container:getAllEvalRecurse(function(item)
+            local data = item:getModData()
+            return data ~= nil and data[TestKit.MARK] == true
+        end)
+        for i = 0, items:size() - 1 do out[#out + 1] = items:get(i):getFullType() end
+    end)
+    table.sort(out)
+    return ok and out or {}
+end
+
+--- Before the skill starts: what its judgement compares against.
+local function baseline(run, player)
+    local b = { x = player:getX(), y = player:getY(), bitten = bitten(player) }
+    b.near = nearestMarked(run, player)
+    local okN, hunger, thirst = pcall(State.needs, player)
+    if okN then b.hunger, b.thirst = hunger, thirst end
+    run.base = b
+end
+
 --- Steps 1-4. Returns nil, or why the scenario cannot run.
 local function setUp(run, player)
     local removed = removeMarked()
@@ -346,15 +568,36 @@ local function setUp(run, player)
         log(string.format('scenario %s: removed %d zombie%s it did not spawn within %d tiles', run.def.name, wild,
             wild == 1 and '' or 's', Scenario.CLEAR_RADIUS))
     end
-    local own = ownWeapons(player)
+    local skill = run.def.skill or 'fight'
+    local own = skill == 'fight' and ownWeapons(player) or {}
     if #own > 0 then
         return nil, 'the player carries weapons testkit did not add (' .. table.concat(own, ', ')
             .. '): fight would use them; drop them or use another save'
     end
     pcall(function() player:getBodyDamage():RestoreToFullHealth() end)
-    local kit = TestKit.run(player, run.def.kit)
-    log('scenario ' .. run.def.name .. ': testkit ' .. kit)
-    if string.find(kit, ' failed: ', 1, true) then return 'testkit ' .. kit end
+    if run.def.kit then
+        local kit = TestKit.run(player, run.def.kit)
+        log('scenario ' .. run.def.name .. ': testkit ' .. kit)
+        if string.find(kit, ' failed: ', 1, true) then return 'testkit ' .. kit end
+    end
+    if run.def.items then
+        local names = {}
+        for _, t in ipairs(run.def.items) do names[#names + 1] = addMarked(player:getInventory(), t):getDisplayName() end
+        log('scenario ' .. run.def.name .. ': added ' .. table.concat(names, ', '))
+    end
+    if run.def.needs then
+        setNeeds(player, run.def.needs)
+        log(string.format('scenario %s: hunger %.2f, thirst %.2f', run.def.name, run.def.needs.hunger,
+            run.def.needs.thirst))
+    end
+    if run.def.crate then
+        local why = placeCrate(run, player)
+        if why then return why end
+    end
+    if not run.def.door and not run.def.zombies then
+        run.zombies = {}
+        return
+    end
 
     local spots, specs, zombies
     if run.def.door then
@@ -413,6 +656,38 @@ local function observe(run, fightRun, now)
         pcall(function() dead = dead or z.zombie:isDead() or z.zombie:getHealth() <= 0 end)
         if not dead then obs.alive[z.role] = true end
     end
+    local skill = run.def.skill or 'fight'
+    if skill ~= 'fight' then
+        local player = getPlayer()
+        local b = run.base or {}
+        obs.skill = skill
+        if b.x then
+            local dx, dy = player:getX() - b.x, player:getY() - b.y
+            obs.moved = math.sqrt(dx * dx + dy * dy)
+        end
+        if run.zombies and #run.zombies > 0 then
+            obs.nearStart, obs.nearEnd = b.near, nearestMarked(run, player)
+            obs.bitten = bitten(player) - (b.bitten or 0)
+        end
+        if run.def.crate then
+            obs.walked = obs.walked or fightRun.walk ~= nil
+            obs.taken = marked(player:getInventory())
+            obs.left = crate and crate.object:getContainer() and marked(crate.object:getContainer()) or {}
+        end
+        if skill == 'eat' then
+            obs.kind, obs.item = fightRun.kind, fightRun.itemName
+            local okN, hunger, thirst = pcall(State.needs, player)
+            obs.hungerStart, obs.thirstStart = b.hunger, b.thirst
+            if okN then obs.hungerEnd, obs.thirstEnd = hunger, thirst end
+        end
+        if skill == 'wait' then
+            local okQ, q = pcall(function()
+                local queue = ISTimedActionQueue.getTimedActionQueue(player)
+                return queue and queue.queue and #queue.queue or 0
+            end)
+            obs.queued = okQ and q or 0
+        end
+    end
     return obs
 end
 
@@ -422,16 +697,17 @@ local function say(ctx, line)
 end
 
 --- Start a scenario (or `all`). ctx: startSkill(name) -> run, stopSkill(), report(line).
-function Scenario.start(name, seq, player, now, ctx)
+function Scenario.start(name, seq, player, now, ctx, times)
     if current then Scenario.finish(player, now, ctx, 'replaced by a new scenario') end
+    times = (name ~= 'all' and tonumber(times)) or 1
     local queue = {}
     if name == 'all' then
         for _, s in ipairs(LIST) do queue[#queue + 1] = s end
     else
-        queue[1] = BY_NAME[name]
+        for _ = 1, times do queue[#queue + 1] = BY_NAME[name] end
     end
     current = { name = name, seq = seq, queue = queue, index = 0, passed = 0, ran = 0, skipped = 0,
-        nextAt = now, godWas = nil }
+        nextAt = now, godWas = nil, times = times }
     local okGod, was = pcall(function() return player:isGodMod() end)
     current.godWas = okGod and was == true
     if isClient and isClient() then
@@ -442,14 +718,19 @@ function Scenario.start(name, seq, player, now, ctx)
     if not setGod(player, true) then
         log('scenario: god mode is not available in this game: zombies can hurt the player')
     end
-    log('scenario ' .. name .. ' started (seq ' .. tostring(seq) .. ')')
+    log('scenario ' .. name .. (times > 1 and (' x' .. times) or '') .. ' started (seq ' .. tostring(seq) .. ')')
 end
 
 local function endScenario(run, player, ctx, ok, line)
     current.ran = current.ran + 1
     if ok then current.passed = current.passed + 1 end
-    say(ctx, 'scenario ' .. run.def.name .. ': ' .. line)
+    local label = run.def.name
+    if current.times > 1 then label = string.format('%s (%d/%d)', label, current.index, current.times) end
+    say(ctx, 'scenario ' .. label .. ': ' .. line)
     current.run = nil
+    -- What this one placed goes before the next one sets up.
+    removeCrate()
+    unhideContainers()
 end
 
 --- Clean up and say the summary.
@@ -459,11 +740,14 @@ function Scenario.finish(player, now, ctx, why)
     if why then say(ctx, 'scenario ' .. current.name .. ': stopped (' .. why .. ')') end
     local removed = removeMarked()
     local cleared = TestKit.run(player, 'clear')
+    removeCrate()
+    unhideContainers()
     log(string.format('scenario %s: cleaned up: removed %d zombie%s; testkit %s', current.name, removed,
         removed == 1 and '' or 's', cleared))
     setGod(player, current.godWas)
-    if current.name == 'all' and not why then
-        local line = string.format('scenario all: %d/%d PASS', current.passed, current.ran)
+    if (current.name == 'all' or current.times > 1) and not why then
+        local label = current.name == 'all' and 'all' or string.format('%s x%d', current.name, current.times)
+        local line = string.format('scenario %s: %d/%d PASS', label, current.passed, current.ran)
         if current.skipped > 0 then line = line .. string.format(' (%d skipped)', current.skipped) end
         say(ctx, line)
     end
@@ -492,6 +776,8 @@ function Scenario.update(player, now, ctx)
             current.skipped = current.skipped + 1
             say(ctx, 'scenario ' .. def.name .. ': SKIP (' .. skip .. ')')
             current.run, current.nextAt = nil, now + Scenario.GAP_MS
+            removeCrate()
+            unhideContainers()
             return
         end
         if err then
@@ -504,19 +790,27 @@ function Scenario.update(player, now, ctx)
     end
     if run.phase == 'settling' then
         if now < run.fightAt then return end
-        run.fight = ctx.startSkill('fight')
+        baseline(run, player)
+        run.fight = ctx.startSkill(run.def.skill or 'fight')
         run.phase, run.startMs = 'fighting', now
         return
     end
-    -- fighting
+    -- the skill is running
     local fightRun = run.fight
     if fightRun.walk then run.obs.walked = true end
-    if fightRun.status == 'running' then
-        if now - run.startMs < Scenario.WAIT_MS then return end
+    if run.def.runFor and fightRun.status == 'running' then
+        if now - run.startMs < run.def.runFor then return end
+        local obs = observe(run, fightRun, now)
+        obs.secs = math.floor((now - run.startMs) / 1000)
+        local ok, line = Scenario.judge(run.def.name, obs)
+        endScenario(run, player, ctx, ok, line)
+    elseif fightRun.status == 'running' then
+        local waitMs = run.def.waitMs or Scenario.WAIT_MS
+        if now - run.startMs < waitMs then return end
         ctx.stopSkill()
         local obs = observe(run, fightRun, now)
-        endScenario(run, player, ctx, false, 'FAIL (fight still running after '
-            .. math.floor(Scenario.WAIT_MS / 1000) .. ' s; ' .. facts(obs) .. ')')
+        endScenario(run, player, ctx, false, 'FAIL (' .. (run.def.skill or 'fight') .. ' still running after '
+            .. math.floor(waitMs / 1000) .. ' s; ' .. facts(obs) .. ')')
     else
         local ok, line = Scenario.judge(run.def.name, observe(run, fightRun, now))
         endScenario(run, player, ctx, ok, line)

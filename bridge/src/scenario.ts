@@ -1,7 +1,7 @@
-// TEST ONLY: set up a fight situation in the game and run fight on it.
-//   npm run cmd -- scenario <name|all>
+// TEST ONLY: set up a situation in the game and run a skill on it.
+//   npm run cmd -- scenario <name|all> [times]
 // Writes Zomboid/Lua/JevPlays/scenario.txt; the mod's Scenario.lua reads it, spawns marked
-// zombies, puts testkit weapons in the inventory, runs fight and prints
+// zombies, puts testkit weapons, food or a crate in place, runs the skill and prints
 // "[JevPlays] scenario <name>: PASS/FAIL (...)". This is not a skill: it is kept out of SKILLS
 // (action.ts), so it never reaches the list Jev picks skills from.
 import { readFile } from 'node:fs/promises';
@@ -18,6 +18,11 @@ export const SCENARIOS = [
   'crawler',
   'stomp',
   'door',
+  'flee',
+  'loot',
+  'eat',
+  'drink',
+  'idle',
   'all',
 ] as const;
 export type ScenarioName = (typeof SCENARIOS)[number];
@@ -26,13 +31,24 @@ export function isScenario(s: string): s is ScenarioName {
   return (SCENARIOS as readonly string[]).includes(s);
 }
 
+/** Most runs one `scenario <name> <times>` asks for; the same as Scenario.MAX_TIMES in the mod. */
+export const MAX_TIMES = 20;
+
 export interface ScenarioCommand {
   seq: number;
   name: ScenarioName;
+  /** Run it this many times and print "N/times PASS" (1 when left out; `all` runs once). */
+  times?: number;
 }
 
+export function isTimes(n: number): boolean {
+  return Number.isSafeInteger(n) && n >= 1 && n <= MAX_TIMES;
+}
+
+/** times goes before name: a file cut off before the name line is never read. */
 export function formatScenario(cmd: ScenarioCommand): string {
-  return `seq=${cmd.seq}\nname=${cmd.name}\n`;
+  const times = cmd.times && cmd.times > 1 ? `times=${cmd.times}\n` : '';
+  return `seq=${cmd.seq}\n${times}name=${cmd.name}\n`;
 }
 
 /** Same rules as Scenario.parse in the mod: seq and a known name, or null (half-written). */
@@ -45,7 +61,10 @@ export function parseScenario(text: string): ScenarioCommand | null {
   const seq = /^\d+$/.test(values.seq ?? '') ? Number(values.seq) : NaN;
   const name = values.name ?? '';
   if (!Number.isSafeInteger(seq) || seq <= 0 || !isScenario(name)) return null;
-  return { seq, name };
+  if (values.times === undefined) return { seq, name };
+  const times = /^\d+$/.test(values.times) ? Number(values.times) : NaN;
+  if (!isTimes(times)) return null;
+  return times > 1 && name !== 'all' ? { seq, name, times } : { seq, name };
 }
 
 /** One more than the seq in scenario.txt, or the time in ms when there is no readable file. */
@@ -61,8 +80,9 @@ export async function nextScenarioSeq(file: string, now: () => number = Date.now
   return cmd ? cmd.seq + 1 : now();
 }
 
-export async function sendScenario(file: string, name: ScenarioName): Promise<ScenarioCommand> {
-  const cmd = { seq: await nextScenarioSeq(file), name };
+export async function sendScenario(file: string, name: ScenarioName, times = 1): Promise<ScenarioCommand> {
+  const cmd: ScenarioCommand = { seq: await nextScenarioSeq(file), name };
+  if (times > 1 && name !== 'all') cmd.times = times;
   await writeFileAtomic(file, formatScenario(cmd));
   return cmd;
 }

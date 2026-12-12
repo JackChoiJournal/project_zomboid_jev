@@ -18,13 +18,26 @@ describe('scenario (test only)', () => {
   it('is not a skill Jev can pick', () => {
     expect(isSkill('scenario')).toBe(false);
     expect(SKILLS).not.toContain('scenario');
-    for (const name of SCENARIOS) expect(isSkill(name)).toBe(false);
+    // flee, loot and eat share a skill's name, but only ever go to scenario.txt, never action.txt.
+    for (const name of SCENARIOS) expect(['flee', 'loot', 'eat'].includes(name) || !isSkill(name)).toBe(true);
   });
 
-  it('has every fight scenario the task asks for, and all', () => {
+  it('has every fight scenario, one for each other skill (tsk_21), and all', () => {
     expect(SCENARIOS).toEqual([
-      'gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door', 'all',
+      'gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door',
+      'flee', 'loot', 'eat', 'drink', 'idle', 'all',
     ]);
+  });
+
+  it('writes times before the name, reads it back, and refuses a bad count', () => {
+    const text = formatScenario({ seq: 12, name: 'flee', times: 5 });
+    expect(text).toBe('seq=12\ntimes=5\nname=flee\n');
+    expect(parseScenario(text)).toEqual({ seq: 12, name: 'flee', times: 5 });
+    expect(formatScenario({ seq: 12, name: 'flee', times: 1 })).toBe('seq=12\nname=flee\n');
+    expect(parseScenario('seq=12\ntimes=1\nname=flee\n')).toEqual({ seq: 12, name: 'flee' });
+    expect(parseScenario('seq=12\ntimes=5\nname=all\n')).toEqual({ seq: 12, name: 'all' });
+    expect(parseScenario('seq=12\ntimes=0\nname=flee\n')).toBeNull();
+    expect(parseScenario('seq=12\ntimes=21\nname=flee\n')).toBeNull();
   });
 
   it('writes what the mod reads, and skips half-written files', () => {
@@ -52,6 +65,8 @@ describe('scenario (test only)', () => {
       const cmd = await sendScenario(file, 'all');
       expect(cmd).toEqual({ seq: 42, name: 'all' });
       expect(await readFile(file, 'utf8')).toBe('seq=42\nname=all\n');
+      expect(await sendScenario(file, 'loot', 5)).toEqual({ seq: 43, name: 'loot', times: 5 });
+      expect(await readFile(file, 'utf8')).toBe('seq=43\ntimes=5\nname=loot\n');
     });
   });
 
