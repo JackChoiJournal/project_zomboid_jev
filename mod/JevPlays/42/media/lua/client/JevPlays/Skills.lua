@@ -11,8 +11,12 @@ local State = require('JevPlays/State')
 local Skills = {}
 
 -- Which kind of weapon fight tries first; the next kind is used when one cannot be (no weapon,
--- out of ammo). Kinds: 'firearm', 'melee'. Change the order here to prefer melee.
-Skills.WEAPON_ORDER = { 'firearm', 'melee' }
+-- out of ammo). Kinds: 'firearm', 'melee'.
+-- The firearm is off (tsk_19, Jack's choice B in cnv_23 msg_79): with keyboard and mouse the game
+-- aims a gun at the real cursor every frame (AimingReticle -> Mouse.getXA) and Lua cannot change
+-- that, so fight would have to take the person's cursor. Its code stays; put 'firearm' back in
+-- this list to turn it on again once there is a way to aim without the cursor.
+Skills.WEAPON_ORDER = { 'melee' }
 
 -- fight's range in tiles: it goes after the nearest zombie within this, aims a gun at it, walks up
 -- to it with a melee weapon, and is done when none is left within it.
@@ -268,7 +272,9 @@ end
 --   melee:   equip the best melee weapon; walk up to the nearest zombie (the game's own
 --            ISWalkToTimedAction) until it is in the weapon's reach, then face it and swing.
 -- A kind that cannot be used, or stops being usable (out of ammo), hands over to the next kind.
--- Ends: no zombie within Skills.FIGHT_RANGE, or 20 s. Fails at once when no kind has a usable weapon.
+-- Zombies on the ground get the melee weapon, or the foot when there is none.
+-- Ends: no zombie within Skills.FIGHT_RANGE, or 20 s. Fails when a standing zombie
+-- is the next to fight and no kind has a usable weapon.
 
 local fight = {}
 
@@ -1187,8 +1193,11 @@ function fight.start(run, player)
     run.tries, run.shots, run.hits = 0, 0, 0
     Skills.fightRun = run
     holdCamera()
+    -- No usable weapon is not the end yet: a zombie on the ground can still be stomped. fight
+    -- fails on the first standing zombie it would have to fight (fight.update).
     if not useKindFrom(run, player, 1) then
-        return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
+        run.kind, run.kindIndex = nil, nil
+        log('fight: no usable weapon; can only stomp zombies on the ground')
     end
 end
 
@@ -1237,7 +1246,10 @@ function fight.update(run, player, now)
         end
     end
     -- Shots miss zombies on the ground (tsk_12): those get a melee weapon, or the foot.
-    local impl = nearest.down and GROUND or WEAPONS[run.kind]
+    local impl = nearest.down and GROUND or (run.kind and WEAPONS[run.kind])
+    if not impl then
+        return 'failed', 'no usable weapon (' .. table.concat(run.whyNot, '; ') .. ')'
+    end
     local status, why = impl.update(run, player, now, nearest)
     if status ~= 'next' then return nil end
     log('fight: ' .. run.kind .. ' cannot go on: ' .. tostring(why))

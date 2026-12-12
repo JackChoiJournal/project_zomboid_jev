@@ -23,7 +23,7 @@ describe('scenario (test only)', () => {
 
   it('has every fight scenario the task asks for, and all', () => {
     expect(SCENARIOS).toEqual([
-      'gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'shove', 'door', 'all',
+      'gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door', 'all',
     ]);
   });
 

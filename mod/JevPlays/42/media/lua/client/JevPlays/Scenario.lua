@@ -30,6 +30,7 @@ Scenario.GAP_MS = 1000       -- between two scenarios of `all`
 -- dist: tiles from the player; turn: degrees off the scenario's direction; kind: standing,
 -- downed (knocked down) or crawler. kit: the testkit kit. door: a zombie behind a closed door.
 local LIST = {
+    -- A loaded gun and nothing else: fight does not shoot (the firearm is off, tsk_19) and fails.
     { name = 'gun', kit = 'gun', zombies = { { role = 'standing', kind = 'standing', dist = 5 } } },
     { name = 'melee-walk', kit = 'melee', zombies = { { role = 'standing', kind = 'standing', dist = 5 } } },
     { name = 'emptygun', kit = 'emptygun', zombies = { { role = 'standing', kind = 'standing', dist = 5 } } },
@@ -42,8 +43,8 @@ local LIST = {
         { role = 'crawler', kind = 'crawler', dist = 2.5 },
         { role = 'standing', kind = 'standing', dist = 5, turn = 45 },
     } },
+    -- Only a gun: a zombie on the ground is still stomped.
     { name = 'stomp', kit = 'gun', zombies = { { role = 'downed', kind = 'downed', dist = 2 } } },
-    { name = 'shove', kit = 'gun', zombies = { { role = 'standing', kind = 'standing', dist = 1 } } },
     { name = 'door', kit = 'melee', door = true },
 }
 Scenario.LIST = LIST
@@ -105,9 +106,13 @@ end
 
 -- Each returns nil when fight did what it should, or what it did wrong.
 local EXPECT = {
+    -- The firearm is off (tsk_19): a gun alone is no usable weapon against a standing zombie.
     gun = function(o)
-        if (o.shots or 0) == 0 then return 'no shot went off' end
-        if (o.shotHits or 0) == 0 then return 'shots went off but none hit' end
+        if (o.shots or 0) > 0 then return 'a shot went off' end
+        if o.kind == 'firearm' then return 'used the gun' end
+        if o.status ~= 'failed' or not string.find(tostring(o.reason), 'no usable weapon', 1, true) then
+            return 'expected failed: no usable weapon'
+        end
     end,
     ['melee-walk'] = function(o)
         if o.kind ~= 'melee' then return 'did not use the melee weapon' end
@@ -140,15 +145,10 @@ local EXPECT = {
         if count(o.alive) > 0 then return 'done while a zombie is still alive' end
     end,
     stomp = function(o)
+        if (o.shots or 0) > 0 then return 'a shot went off' end
         if (o.stomps or 0) == 0 then return 'never stomped' end
-        if count(o.alive) > 0 then return 'the zombie on the ground is still alive' end
-    end,
-    -- A loaded gun and a standing zombie at arm's length: shove it off first, then kill it.
-    shove = function(o)
-        if o.kind ~= 'firearm' then return 'did not use the gun' end
-        if (o.shoves or 0) == 0 then return 'never shoved' end
         if o.status ~= 'done' then return 'expected done' end
-        if count(o.alive) > 0 then return 'the zombie is still alive' end
+        if count(o.alive) > 0 then return 'the zombie on the ground is still alive' end
     end,
     door = function(o)
         if #(o.hits or {}) > 0 or (o.shots or 0) > 0 then return 'attacked the zombie behind the door' end

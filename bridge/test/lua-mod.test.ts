@@ -275,6 +275,10 @@ function BAT()
 end
 `;
 
+// The mod has the firearm off (Skills.WEAPON_ORDER = { 'melee' }, tsk_19). Tests of the gun code
+// turn it back on the way the comment there says, so the code stays tested for when it returns.
+const GUNS_ON = "Skills.WEAPON_ORDER = { 'firearm', 'melee' }";
+
 /** Run body with the mod on package.path and the stubs loaded; body returns a value for Json.encode. */
 function runLua(body: string): unknown {
   const L = lauxlib.luaL_newstate();
@@ -299,7 +303,7 @@ describe('mod Lua files', () => {
   it('all compile', () => {
     const files = readdirSync(modDir).filter((f) => f.endsWith('.lua'));
     expect(files).toEqual(
-      expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'Scenario.lua', 'Skills.lua', 'State.lua', 'TestKit.lua']),
+      expect.arrayContaining(['Action.lua', 'Json.lua', 'Main.lua', 'MouseGuard.lua', 'Scenario.lua', 'Skills.lua', 'State.lua', 'TestKit.lua']),
     );
     for (const f of files) {
       const L = lauxlib.luaL_newstate();
@@ -346,6 +350,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local run = Skills.start('wait', PLAYER, 1000, 1)
         Skills.update(run, PLAYER, 6500)
         return Skills.report(run, 6500)
@@ -357,6 +362,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(130, 100)
         local run = Skills.start('flee', PLAYER, 0, 1)
         return { report = Skills.report(run, 0), reason = run.reason }
@@ -368,6 +374,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local run = Skills.start('eat', PLAYER, 0, 1)
         return { status = run.status, reason = run.reason }
       `),
@@ -378,6 +385,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
@@ -407,6 +415,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         BALLISTICS = nil
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -423,6 +432,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         BALLISTICS = nil
         BALLISTICS_ON_UPDATE = {}
         ZOMBIE(101.3, 100.5)
@@ -437,6 +447,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         PLAYER.getBallisticsController = nil
         PLAYER.updateBallistics = nil
         ZOMBIE(101.3, 100.5)
@@ -451,9 +462,11 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         HELD = GUN()
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
         return { swings = PLAYER.swings, shots = SHOTS, status = run.status, reason = run.reason }
       `),
     ).toEqual({
@@ -462,10 +475,50 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
+  it('the firearm is off by default: a loaded gun alone is no usable weapon, nothing is fired or aimed', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        local order = Skills.WEAPON_ORDER
+        HELD = GUN({ chambered = true, ammo = 5 })
+        ZOMBIE(103.5, 100.5)
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
+        return { order = order, shots = SHOTS, aiming = PLAYER:isAiming(), forceAim = PLAYER.forceAim == true,
+                 queued = #QUEUE(), status = run.status, reason = run.reason }
+      `),
+    ).toEqual({
+      order: ['melee'], shots: 0, aiming: false, forceAim: false, queued: 0, status: 'failed',
+      reason: 'no usable weapon (melee: no melee weapon)',
+    });
+  });
+
+  it('with only a loaded gun (firearm off), a zombie on the ground is stomped and fight ends done', () => {
+    expect(
+      runLua(`
+        local Skills = require('JevPlays/Skills')
+        HELD = GUN({ chambered = true, ammo = 5 })
+        local z = ZOMBIE(100.9, 100.5)
+        z.down = true
+        local run = Skills.start('fight', PLAYER, 0, 1)
+        local afterStart = run.status
+        RUN_QUEUE()
+        PLAYER.x, PLAYER.y = 100.6, 100.5            -- beside it
+        for t = 100, 3000, 100 do
+          Skills.update(run, PLAYER, t)
+          if STOMPS > 0 and not z.dead then z.dead = true end
+          if run.status ~= 'running' then break end
+        end
+        return { afterStart = afterStart, stomps = STOMPS > 0, shots = SHOTS, status = run.status, reason = run.reason }
+      `),
+    ).toEqual({ afterStart: 'running', stomps: true, shots: 0, status: 'done', reason: 'no zombie within 6' });
+  });
+
   it('fight never swings with a gun still in hand', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         HELD = GUN()
         INV = { BAT() }
         ZOMBIE(101.3, 100.5)
@@ -481,18 +534,19 @@ describe('Skills.lua lifecycle', () => {
     });
   });
 
-  it('fight fails at once with no weapon at all', () => {
+  it('fight fails on the first standing zombie with no weapon at all', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
         HELD = nil
         ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
         return { swings = PLAYER.swings, status = run.status, reason = run.reason }
       `),
     ).toEqual({
       swings: 0, status: 'failed',
-      reason: 'no usable weapon (firearm: no gun with ammo; melee: no melee weapon)',
+      reason: 'no usable weapon (melee: no melee weapon)',
     });
   });
 
@@ -500,6 +554,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         HELD = KNIFE
         local gun = GUN({ chambered = true, ammo = 2 })
         INV = { KNIFE, gun }
@@ -516,6 +571,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         Skills.WEAPON_ORDER = { 'melee', 'firearm' }
         local bat = BAT()
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -533,6 +589,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local z = ZOMBIE(105.5, 100.5)            -- 5 tiles: inside the fight range and the gun's range
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -548,6 +605,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         BALLISTICS = nil
         HELD = GUN({ chambered = true, ammo = 2 })
         ZOMBIE(102.5, 100.5)
@@ -569,6 +627,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local gun = GUN({ chambered = true, ammo = 3 })
         HELD = gun
         ZOMBIE(102.5, 100.5)
@@ -594,6 +653,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local gun = GUN()
         LOOSE = 2
         INV = { gun }
@@ -619,6 +679,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local bat = BAT()
         HELD = GUN()
         INV = { HELD, bat }
@@ -650,6 +711,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         BALLISTICS = nil
         HELD = GUN({ chambered = true, ammo = 2 })
         ZOMBIE(102.5, 100.5)
@@ -675,6 +737,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         HELD = GUN({ chambered = true, ammo = 2 })
         ZOMBIE(102.5, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -696,6 +759,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local z = ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)            -- swings
@@ -725,6 +789,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local run = Skills.start('fight', PLAYER, 0, 1)
         SWINGING = true
         Skills.stop(run, PLAYER, 1000)
@@ -741,6 +806,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local run = Skills.start('fight', PLAYER, 0, 1)
         SWINGING = true
         Skills.stop(run, PLAYER, 1000)
@@ -754,12 +820,14 @@ describe('Skills.lua lifecycle', () => {
     ).toEqual({ during: false, after: true });
   });
 
-  it('fight puts the camera setting back when it fails at once', () => {
+  it('fight puts the camera setting back when it fails for want of a weapon', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
         HELD = nil
+        ZOMBIE(101.3, 100.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
+        Skills.update(run, PLAYER, 100)
         return { status = run.status, pan = PAN_CAMERA }
       `),
     ).toEqual({ status: 'failed', pan: true });
@@ -770,6 +838,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local gun = GUN({ chambered = true, ammo = 1 })
         HELD = gun
         local z = ZOMBIE(102.5, 100.5)
@@ -813,6 +882,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local gun = GUN({ chambered = true, ammo = 1 })
         FIRE_EVENT('OnWeaponSwingHitPoint', PLAYER, gun)   -- no fight running
         FIRE_EVENT('OnHitZombie', ZOMBIE(1, 1), PLAYER, nil, gun)
@@ -830,6 +900,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local bat = BAT()
         HELD = GUN()
         INV = { HELD, bat }
@@ -851,6 +922,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local bat = BAT()
         HELD = GUN({ chambered = true, ammo = 0 })
         INV = { HELD, bat }
@@ -871,6 +943,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local mag = { getCurrentAmmoCount = function() return 5 end }
         local emptyMag = { getCurrentAmmoCount = function() return 0 end }
         LOOSE = 0
@@ -891,6 +964,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(101.3, 100.5)
         PLAYER.faceThisObject = function() error('boom') end
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -904,6 +978,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(107, 100.5)                         -- 6.5 tiles: outside the range
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
@@ -918,6 +993,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local door = ZOMBIE(102.5, 100.5); door.hidden = true   -- 2 tiles, behind a closed door
         local seen = ZOMBIE(100.5, 104.5)                        -- 4 tiles, in the open
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -944,6 +1020,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local win = ZOMBIE(102.5, 100.5); win.walled = true     -- seen through a window, no way to it
         ZOMBIE(100.5, 104.5)
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -958,6 +1035,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local a = ZOMBIE(102.5, 100.5); a.hidden = true
         local b = ZOMBIE(100.5, 103.5); b.walled = true
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -981,6 +1059,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(101.0, 100.5)                       -- 0.5 tiles: inside the 0.61-tile minimum range
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -1007,6 +1086,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -1037,6 +1117,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles, stays there
         HELD = GUN({ chambered = true, ammo = 8 })
         DUD = true                                                        -- shots never go off
@@ -1058,6 +1139,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(101.3, 100.5)
         HELD = GUN({ chambered = true, ammo = 2 })
         PLAYING, MELEE_DELAY = true, 0
@@ -1091,6 +1173,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ZOMBIE(102.5, 100.5)
         HELD = GUN({ chambered = true, ammo = 2 })
         NOT_READY = { recoil = 1 }
@@ -1123,6 +1206,7 @@ describe('Skills.lua lifecycle', () => {
   it('melee walks up to a zombie 4-6 tiles away, then stops walking and swings', () => {
     const out = runLua(`
       local Skills = require('JevPlays/Skills')
+      ${GUNS_ON}
       local z = ZOMBIE(105.5, 100.5)             -- 5 tiles; the knife reaches 1.0
       local run = Skills.start('fight', PLAYER, 0, 1)
       Skills.update(run, PLAYER, 100)
@@ -1158,6 +1242,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local fallen = ZOMBIE(102.5, 100.5); fallen.down = true   -- 2 tiles, knocked down
         local standing = ZOMBIE(100.5, 104.5)                      -- 4 tiles, standing
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -1185,6 +1270,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local crawler = ZOMBIE(102.5, 100.5); crawler.crawling = true   -- 2 tiles, crawling
         ZOMBIE(100.5, 104.5)                                             -- 4 tiles, standing
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -1212,6 +1298,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local crawler = ZOMBIE(104.5, 100.5); crawler.crawling = true   -- 4 tiles, crawling
         local standing = ZOMBIE(100.5, 102.5)                            -- 2 tiles, standing
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -1227,6 +1314,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local fallen = ZOMBIE(101.5, 100.5); fallen.down = true          -- 1 tile, knocked down
         local crawler = ZOMBIE(100.5, 103.5); crawler.crawling = true    -- 3 tiles, crawling
         ZOMBIE(105.5, 100.5)                                              -- 5 tiles, standing
@@ -1246,6 +1334,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local fallen = ZOMBIE(103.5, 100.5); fallen.down = true          -- 3 tiles, knocked down
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
@@ -1280,6 +1369,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local z = ZOMBIE(103.5, 100.5); z.down = true                    -- 3 tiles, knocked down
         HELD = GUN({ chambered = true, ammo = 2 })
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -1318,6 +1408,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
           return { __class = 'ISPathFindAction', x = x, y = y, aimingWhenAsked = p:isAiming() } end }
         local z = ZOMBIE(103.5, 100.5); z.down = true                    -- 3 tiles, knocked down
@@ -1353,6 +1444,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
           return { __class = 'ISPathFindAction', x = x, y = y } end }
         local z = ZOMBIE(101.0, 100.5); z.down = true                    -- 0.5 tiles
@@ -1380,6 +1472,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         ISPathFindAction = { pathToLocationF = function(self, p, x, y, z)
           return { __class = 'ISPathFindAction', x = x, y = y } end }
         local z = ZOMBIE(103.5, 100.5); z.down = true
@@ -1430,6 +1523,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local z = ZOMBIE(101.3, 100.5)                                    -- 0.8 tiles: in reach
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)
@@ -1447,6 +1541,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local gun = GUN({ chambered = false, ammo = 3, jammed = true })  -- jammed: racking never helps
         ISReloadWeaponAction.canRack = function(g) return true end
         HELD = gun
@@ -1473,6 +1568,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local gun = GUN({ chambered = true, ammo = 3 })
         HELD = gun
         ZOMBIE(102.5, 100.5)
@@ -1494,6 +1590,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         LOOK, DELAY, VERT = 0.5, 0, nil                                   -- the body still turning: 29 deg off
         function PLAYER:getLookAngleRadians() return LOOK end
         function PLAYER:getAimingDelay() return DELAY end
@@ -1533,6 +1630,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         -- The game's projection at zoom 1, camera at 0,0 (IsoUtils.XToScreen/YToScreen, XToIso/YToIso).
         MOUSE = { x = 5, y = 7 }
         MOUSE_FROZEN = false
@@ -1583,6 +1681,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         function PLAYER:getLookAngleRadians() return 0.5 end
         ZOMBIE(105.5, 100.5)
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -1605,6 +1704,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local fallen = ZOMBIE(101.3, 100.5); fallen.down = true          -- 0.8 tiles, knocked down
         local gun = GUN({ chambered = true, ammo = 2 })
         HELD = gun
@@ -1630,6 +1730,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local fallen = ZOMBIE(101.3, 100.5); fallen.down = true    -- 0.8 tiles, on the ground, in reach
         local run = Skills.start('fight', PLAYER, 0, 1)
         Skills.update(run, PLAYER, 100)                            -- only one on the ground: swing at it
@@ -1645,6 +1746,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local fallen = ZOMBIE(102.5, 100.5); fallen.down = true    -- 2 tiles, on the ground
         ZOMBIE(100.5, 104.5)                                       -- 4 tiles, standing
         local run = Skills.start('fight', PLAYER, 0, 1)
@@ -1659,6 +1761,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local dead = ZOMBIE(101.5, 100.5); dead.dead = true        -- 1 tile, dead
         local alive = ZOMBIE(100.5, 104.5)                         -- 4 tiles
         HELD = GUN({ chambered = true, ammo = 2 })
@@ -1678,6 +1781,7 @@ describe('Skills.lua lifecycle', () => {
       runLua(`
         ${FIGHT_LOG}
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         function KNIFE:getMinRange() return 0.61 end
         local attempts = 0
         local attempt = PLAYER.AttemptAttack
@@ -1701,6 +1805,7 @@ describe('Skills.lua lifecycle', () => {
     expect(
       runLua(`
         local Skills = require('JevPlays/Skills')
+        ${GUNS_ON}
         local run = Skills.start('wait', PLAYER, 0, 1)
         local before = CLEARED
         Skills.stop(run, PLAYER, 3000)
@@ -1728,15 +1833,127 @@ const LOOP_FOR_KIT = String.raw`
     getFileWriter = function()
       return { write = function(_, text) STATE = text end, close = function() end }
     end
-    local tick
-    Events = { OnTick = { Add = function(fn) tick = fn end } }
+    local tick, tickEvenPaused
+    Events = {
+      OnTick = { Add = function(fn) tick = fn end },
+      OnTickEvenPaused = { Add = function(fn) tickEvenPaused = fn end },
+    }
     require('JevPlays/Main')
-    function STEP(ms) NOW = NOW + ms; tick() end
+    -- PAUSED: the game is paused; only OnTickEvenPaused fires (IngameState.updateInternal).
+    PAUSED = false
+    isGamePaused = function() return PAUSED end
+    function STEP(ms) NOW = NOW + ms; tickEvenPaused(); if not PAUSED then tick() end end
     function SKILL()
       local s = string.match(STATE, '"skill":(%b{})')
       return s
     end
   `;
+
+// A stand-in for the game's ISUIElement: records what MouseGuard does to it.
+const UI_STUB = String.raw`
+    UI = {}
+    SCREEN = { w = 1920, h = 1080 }
+    function CORE:getScreenWidth() return SCREEN.w end
+    function CORE:getScreenHeight() return SCREEN.h end
+    ISUIElement = {}
+    ISUIElement.__index = ISUIElement
+    function ISUIElement:new(x, y, w, h)
+      local o = setmetatable({ x = x, y = y, w = w, h = h, visible = true, tops = 0 }, ISUIElement)
+      return o
+    end
+    function ISUIElement:initialise() end
+    function ISUIElement:setAlwaysOnTop(b) self.alwaysOnTop = b end
+    function ISUIElement:addToUIManager() UI[#UI + 1] = self end
+    function ISUIElement:setVisible(b) self.visible = b end
+    function ISUIElement:getWidth() return self.w end
+    function ISUIElement:getHeight() return self.h end
+    function ISUIElement:setWidth(w) self.w = w end
+    function ISUIElement:setHeight(h) self.h = h end
+    function ISUIElement:bringToTop() self.tops = self.tops + 1 end
+`;
+
+describe('MouseGuard.lua', () => {
+  it('covers the screen and takes every click while the game runs; hides when paused or the player is dead', () => {
+    expect(
+      runLua(`
+        ${UI_STUB}
+        PAUSED = false
+        isGamePaused = function() return PAUSED end
+        local MouseGuard = require('JevPlays/MouseGuard')
+        MouseGuard.update(true)
+        local g = UI[1]
+        local running = {
+          count = #UI, visible = g.visible, onTop = g.alwaysOnTop, size = { g.x, g.y, g.w, g.h },
+          eats = { g:onMouseDown(10, 10), g:onMouseUp(10, 10), g:onRightMouseDown(10, 10),
+                   g:onRightMouseUp(10, 10), g:onMouseDoubleClick(10, 10), g:onMouseMove(3, 4) },
+          wheel = g.onMouseWheel == nil, on = MouseGuard.isOn(),
+        }
+        MouseGuard.update(true)
+        local topsRunning = g.tops
+        PAUSED = true
+        MouseGuard.update(true)
+        local paused = { visible = g.visible, on = MouseGuard.isOn(), tops = g.tops }
+        PAUSED = false
+        SCREEN = { w = 1280, h = 720 }                        -- the window was resized
+        MouseGuard.update(true)
+        local resumed = { visible = g.visible, size = { g.w, g.h }, count = #UI }
+        MouseGuard.update(false)                              -- the player died
+        local dead = { visible = g.visible, on = MouseGuard.isOn() }
+        local log = {}
+        for _, l in ipairs(LOG) do if string.find(l, 'mouse guard', 1, true) then log[#log + 1] = l end end
+        return { running = running, topsRunning = topsRunning, paused = paused, resumed = resumed, dead = dead, log = log }
+      `),
+    ).toEqual({
+      running: {
+        count: 1, visible: true, onTop: true, size: [0, 0, 1920, 1080],
+        eats: [true, true, true, true, true, true], wheel: true, on: true,
+      },
+      topsRunning: 2,
+      paused: { visible: false, on: false, tops: 2 },
+      resumed: { visible: true, size: [1280, 720], count: 1 },
+      dead: { visible: false, on: false },
+      log: [
+        '[JevPlays] mouse guard on: clicks in the game window are ignored until the game is paused',
+        '[JevPlays] mouse guard off: the mouse works',
+        '[JevPlays] mouse guard on: clicks in the game window are ignored until the game is paused',
+        '[JevPlays] mouse guard off: the mouse works',
+      ],
+    });
+  });
+
+  it('makes nothing while paused from the start, and does nothing where the game has no ISUIElement', () => {
+    expect(
+      runLua(`
+        ${UI_STUB}
+        isGamePaused = function() return true end
+        local MouseGuard = require('JevPlays/MouseGuard')
+        MouseGuard.update(true)
+        local made = #UI
+        ISUIElement = nil
+        isGamePaused = function() return false end
+        MouseGuard.update(true)
+        return { made = made, on = MouseGuard.isOn() }
+      `),
+    ).toEqual({ made: 0, on: false });
+  });
+
+  it('Main.lua shows the guard while the game runs and hides it while paused, when OnTick does not fire', () => {
+    expect(
+      runLua(`
+        ${UI_STUB}
+        ${LOOP_FOR_KIT}
+        STEP(100)
+        local running = UI[1] and UI[1].visible
+        PAUSED = true
+        STEP(100)
+        local paused = UI[1].visible
+        PAUSED = false
+        STEP(100)
+        return { running = running, paused = paused, resumed = UI[1].visible }
+      `),
+    ).toEqual({ running: true, paused: false, resumed: true });
+  });
+});
 
 describe('Main.lua command loop', () => {
   const LOOP = LOOP_FOR_KIT;
@@ -2005,7 +2222,7 @@ describe('Scenario.lua (test only)', () => {
       bad: 'incomplete',
       stale: 'stale',
       asSkill: 'incomplete',
-      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'shove', 'door'],
+      names: ['gun', 'melee-walk', 'emptygun', 'downed-mixed', 'downed-only', 'crawler', 'stomp', 'door'],
     });
   });
 
@@ -2017,10 +2234,13 @@ describe('Scenario.lua (test only)', () => {
         return { ok = ok, line = line }
       `) as { ok: boolean; line: string };
     const done = `status = 'done', reason = 'no zombie within 6', secs = 4, alive = {}`;
-    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 1, hits = { 'standing' } }`).ok).toBe(true);
-    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 0, hits = {} }`).line).toMatch(
-      /^FAIL \(shots went off but none hit; fight done after 4 s/,
+    // The firearm is off (tsk_19): with only a loaded gun, fight fails and fires nothing.
+    const gunOnly = `status = 'failed', reason = 'no usable weapon (melee: no melee weapon)', secs = 0, hits = {}, alive = { standing = true }`;
+    expect(judge('gun', `{ ${gunOnly} }`).ok).toBe(true);
+    expect(judge('gun', `{ ${done}, kind = 'firearm', shots = 3, shotHits = 1, hits = { 'standing' } }`).line).toMatch(
+      /^FAIL \(a shot went off; fight done after 4 s/,
     );
+    expect(judge('gun', `{ ${done}, hits = {} }`).line).toMatch(/^FAIL \(expected failed: no usable weapon;/);
     expect(judge('melee-walk', `{ ${done}, kind = 'melee', walked = true, meleeHits = 2, hits = { 'standing', 'standing' } }`).ok).toBe(true);
     expect(judge('melee-walk', `{ ${done}, kind = 'melee', walked = false, meleeHits = 2, hits = { 'standing' } }`).line).toMatch(
       /^FAIL \(did not walk up to the zombie;/,
@@ -2049,15 +2269,7 @@ describe('Scenario.lua (test only)', () => {
     expect(judge('stomp', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, stomps = 0, hits = {}, alive = { downed = true } }`).line).toMatch(
       /^FAIL \(never stomped;/,
     );
-    expect(judge('shove', `{ ${done}, kind = 'firearm', shoves = 1, shots = 2, shotHits = 1, hits = { 'standing' } }`).line).toMatch(
-      /^PASS \(.*gun shoves 1; first hit standing; all dead\)$/,
-    );
-    expect(judge('shove', `{ ${done}, kind = 'firearm', shoves = 0, shots = 2, shotHits = 1, hits = { 'standing' } }`).line).toMatch(
-      /^FAIL \(never shoved;/,
-    );
-    expect(judge('shove', `{ status = 'failed', reason = 'timeout after 20 s', secs = 20, kind = 'firearm', shoves = 2, hits = {}, alive = { standing = true } }`).line).toMatch(
-      /^FAIL \(expected done;/,
-    );
+    expect(judge('stomp', `{ ${done}, stomps = 1, shots = 1, hits = {} }`).line).toMatch(/^FAIL \(a shot went off;/);
     const behind = `status = 'done', reason = 'no zombie within 6 that the player can see and reach (1 behind a wall, door or window)', secs = 0, alive = { standing = true }`;
     expect(judge('door', `{ ${behind}, hits = {} }`).ok).toBe(true);
     expect(judge('door', `{ ${behind}, hits = { 'standing' } }`).ok).toBe(false);
@@ -2259,10 +2471,10 @@ describe('Scenario.lua (test only)', () => {
     `) as { reported: string[]; running: boolean; spawned: number };
     expect(out.spawned).toBe(0);
     expect(out.running).toBe(false);
-    expect(out.reported).toHaveLength(10);
+    expect(out.reported).toHaveLength(9);
     expect(out.reported[0]).toBe(
       'scenario gun: SKIP (the player carries weapons testkit did not add (Axe): fight would use them; drop them or use another save)',
     );
-    expect(out.reported[9]).toBe('scenario all: 0/0 PASS (9 skipped)');
+    expect(out.reported[8]).toBe('scenario all: 0/0 PASS (8 skipped)');
   });
 });

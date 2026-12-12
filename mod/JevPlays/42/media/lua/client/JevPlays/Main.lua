@@ -1,7 +1,8 @@
 -- JevPlays entry point.
 -- Every 1000 ms (real time): write the player's state to Zomboid/Lua/JevPlays/state.json.
 -- Every 250 ms (real time): read Zomboid/Lua/JevPlays/action.txt and start the skill it asks for.
--- Every tick: move the running skill on.
+-- Every tick: move the running skill on. Every frame, paused or not: keep the person's mouse clicks
+-- off the character while the game is not paused (MouseGuard.lua).
 -- TEST ONLY: every 250 ms also read Zomboid/Lua/JevPlays/testkit.txt (TestKit.lua) and
 -- scenario.txt (Scenario.lua), and move a running scenario on every tick.
 
@@ -11,6 +12,7 @@ local Action = require('JevPlays/Action')
 local Skills = require('JevPlays/Skills')
 local TestKit = require('JevPlays/TestKit')
 local Scenario = require('JevPlays/Scenario')
+local MouseGuard = require('JevPlays/MouseGuard')
 
 -- Build.lua is written by `npm run deploy` (bridge/src/deploy.ts) into the deployed copy only:
 -- it returns the git commit, so console.txt shows which code the game really loaded.
@@ -201,7 +203,22 @@ local function onTick()
     end
 end
 
+-- The mouse guard must also hide when the game is paused, and OnTick stops while paused
+-- (IngameState.updateInternal sends OnTickEvenPaused every frame, OnTick only when running).
+local function onTickEvenPaused()
+    local player = getPlayer()
+    local alive = player ~= nil and not player:isDead()
+    local ok, err = pcall(MouseGuard.update, alive)
+    if not ok then logThrottled('mouse-guard', getTimestampMs(), 'mouse guard failed: ' .. tostring(err)) end
+end
+
 Events.OnTick.Add(onTick)
+if Events.OnTickEvenPaused then
+    Events.OnTickEvenPaused.Add(onTickEvenPaused)
+else
+    print('[JevPlays] no OnTickEvenPaused event: the mouse guard runs on OnTick and may stay on while paused')
+    Events.OnTick.Add(onTickEvenPaused)
+end
 print('[JevPlays] loaded build ' .. BUILD .. '; writing ' .. STATE_FILE .. ' every ' .. STATE_INTERVAL_MS
     .. ' ms, reading ' .. Action.FILE .. ' every ' .. ACTION_INTERVAL_MS .. ' ms')
 
