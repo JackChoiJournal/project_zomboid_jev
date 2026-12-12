@@ -5,7 +5,8 @@
 -- This is not a skill: it is not in Action.SKILLS and never reaches the skill list Jev picks from.
 --
 -- Each scenario, in order:
---   1. clear: remove the zombies earlier scenarios spawned (marked in modData) and testkit clear;
+--   1. clear: remove the zombies earlier scenarios spawned (marked in modData), any other live zombie
+--      within CLEAR_RADIUS, and testkit clear;
 --   2. heal the player, god mode on while it runs (when the game allows it);
 --   3. testkit puts the scenario's weapons in the inventory;
 --   4. spawn the scenario's zombies near the player with the game's addZombiesInOutfit
@@ -32,7 +33,9 @@ Scenario.GAP_MS = 1000       -- between two scenarios of `all`
 local LIST = {
     -- A loaded gun and nothing else: fight does not shoot (the firearm is off, tsk_19) and fails.
     { name = 'gun', kit = 'gun', zombies = { { role = 'standing', kind = 'standing', dist = 5 } } },
-    { name = 'melee-walk', kit = 'melee', zombies = { { role = 'standing', kind = 'standing', dist = 5 } } },
+    -- 4 tiles, not 5: a zombie spawned 5 tiles off had wandered past fight's 6 by the time the bat
+    -- was in hand (tsk_20), and fight was done without walking.
+    { name = 'melee-walk', kit = 'melee', zombies = { { role = 'standing', kind = 'standing', dist = 4 } } },
     { name = 'emptygun', kit = 'emptygun', zombies = { { role = 'standing', kind = 'standing', dist = 5 } } },
     { name = 'downed-mixed', kit = 'melee', zombies = {
         { role = 'downed', kind = 'downed', dist = 1.5 },
@@ -193,6 +196,30 @@ local function removeMarked()
 end
 Scenario.removeMarked = removeMarked
 
+Scenario.CLEAR_RADIUS = 10   -- zombies the scenario did not spawn are taken away this close
+
+--- Remove live zombies the scenario did not spawn within CLEAR_RADIUS of the player: one that
+--- wandered in turns the test into a different fight (tsk_20: stomp met a standing zombie and
+--- fight rightly failed on it). Farther ones are left alone.
+local function removeWild(player)
+    local px, py, pz = player:getX(), player:getY(), player:getZ()
+    local zombies = getCell():getZombieList()
+    local wild = {}
+    for i = 0, zombies:size() - 1 do
+        local z = zombies:get(i)
+        if z and not z:isDead() and not isMarked(z) and math.abs(z:getZ() - pz) < 1 then
+            local dx, dy = z:getX() - px, z:getY() - py
+            if dx * dx + dy * dy <= Scenario.CLEAR_RADIUS * Scenario.CLEAR_RADIUS then wild[#wild + 1] = z end
+        end
+    end
+    for _, z in ipairs(wild) do
+        z:removeFromWorld()
+        z:removeFromSquare()
+    end
+    return #wild
+end
+Scenario.removeWild = removeWild
+
 --- Weapons in the inventory that testkit did not add: fight would use them too.
 local function ownWeapons(player)
     local items = player:getInventory():getAllEvalRecurse(function(item)
@@ -314,6 +341,11 @@ local function setUp(run, player)
     local cleared = TestKit.run(player, 'clear')
     log(string.format('scenario %s: removed %d zombie%s from before; testkit %s', run.def.name, removed,
         removed == 1 and '' or 's', cleared))
+    local wild = removeWild(player)
+    if wild > 0 then
+        log(string.format('scenario %s: removed %d zombie%s it did not spawn within %d tiles', run.def.name, wild,
+            wild == 1 and '' or 's', Scenario.CLEAR_RADIUS))
+    end
     local own = ownWeapons(player)
     if #own > 0 then
         return nil, 'the player carries weapons testkit did not add (' .. table.concat(own, ', ')

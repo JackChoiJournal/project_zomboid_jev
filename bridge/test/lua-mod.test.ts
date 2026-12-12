@@ -2329,6 +2329,46 @@ describe('Scenario.lua (test only)', () => {
     expect(state.lines[0]).toMatch(/^scenario emptygun: PASS/);
   });
 
+  // tsk_20: a standing zombie the scenario did not spawn turned stomp into a different fight.
+  it('takes away zombies it did not spawn within 10 tiles before it spawns its own, and leaves farther ones', () => {
+    const out = runLua(`
+      ${KIT_INV}
+      ${SCENARIO_WORLD}
+      local Scenario = require('JevPlays/Scenario')
+      local function wild(x, y)
+        local w = ZOMBIE(x, y)
+        w.__class = 'IsoZombie'
+        function w:getModData() return {} end
+        function w:removeFromWorld() self.removed = true end
+        function w:removeFromSquare()
+          for i, v in ipairs(ZOMBIES) do if v == self then table.remove(ZOMBIES, i); return end end
+        end
+        return w
+      end
+      local near, far = wild(104.5, 100.5), wild(130, 130)
+      local ctx = { startSkill = function() return { status = 'running', startMs = 0 } end, stopSkill = function() end }
+      Scenario.start('stomp', 3, PLAYER, 0, ctx)
+      Scenario.update(PLAYER, 0, ctx)
+      local roles = {}
+      for _, z in ipairs(ZOMBIES) do roles[#roles + 1] = z.modData and z.modData.JevPlaysScenario or 'wild' end
+      local said
+      for _, l in ipairs(LOG) do if string.find(l, 'did not spawn', 1, true) then said = l end end
+      return { nearRemoved = near.removed == true, farRemoved = far.removed == true, roles = roles, said = said }
+    `) as { nearRemoved: boolean; farRemoved: boolean; roles: string[]; said: string };
+    expect(out.nearRemoved).toBe(true);
+    expect(out.farRemoved).toBe(false);
+    expect(out.roles).toEqual(['wild', 'downed']);
+    expect(out.said).toBe('[JevPlays] scenario stomp: removed 1 zombie it did not spawn within 10 tiles');
+  });
+
+  it('melee-walk spawns its standing zombie 4 tiles off, so it is still within fight range once the bat is in hand', () => {
+    const out = runLua(`
+      local Scenario = require('JevPlays/Scenario')
+      for _, s in ipairs(Scenario.LIST) do if s.name == 'melee-walk' then return s.zombies[1].dist end end
+    `);
+    expect(out).toBe(4);
+  });
+
   // tsk_16: gun and melee-walk spawned their zombie where fight passed it over as "behind a wall".
   const runEmptygunWith = (world: string) =>
     runLua(`
