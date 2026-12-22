@@ -83,10 +83,13 @@ local FIGHT_SHOVE_RESET = 1.5
 local LOOT_MAX_CANDIDATES = 5
 -- loot's timeout: TIMEOUT_MS.loot for a container near by; for one farther off, LOOT_TIMEOUT_BASE_MS
 -- plus LOOT_TIMEOUT_PER_TILE_MS per tile of straight-line distance, at most LOOT_TIMEOUT_MAX_MS
--- (40 tiles -> 75 s).
+-- (40 tiles -> 75 s; 100 tiles, when hungry or thirsty, -> 165 s).
 local LOOT_TIMEOUT_BASE_MS = 15000
 local LOOT_TIMEOUT_PER_TILE_MS = 1500
-local LOOT_TIMEOUT_MAX_MS = 90000
+local LOOT_TIMEOUT_MAX_MS = 165000
+-- eat's timeout when it walks to water: TIMEOUT_MS.eat, or EAT_WATER_BASE_MS plus
+-- LOOT_TIMEOUT_PER_TILE_MS per tile when that is longer (60 tiles -> 120 s).
+local EAT_WATER_BASE_MS = 30000
 
 -- Containers loot could not reach this session, so it does not walk at them again (State does
 -- not count them either).
@@ -1650,6 +1653,11 @@ function Skills.lootTimeoutMs(dist)
     return math.max(Skills.TIMEOUT_MS.loot, math.min(LOOT_TIMEOUT_MAX_MS, ms))
 end
 
+function Skills.eatWaterTimeoutMs(dist)
+    local ms = EAT_WATER_BASE_MS + math.ceil(dist or 0) * LOOT_TIMEOUT_PER_TILE_MS
+    return math.max(Skills.TIMEOUT_MS.eat, ms)
+end
+
 function loot.start(run, player)
     local candidates, hungry = lootOrder(player, State.findLootTargets(player))
     local tried = 0
@@ -1682,7 +1690,7 @@ function loot.start(run, player)
             State.forgetContainerCount()
         end
     end
-    return 'failed', 'no reachable container within ' .. State.CONTAINER_FAR_RADIUS .. ' tiles'
+    return 'failed', 'no reachable container within ' .. State.containerFarRadius(player) .. ' tiles'
 end
 
 local function takeItems(run, player)
@@ -1743,7 +1751,8 @@ end
 
 ----------------------------------------------------------------------------------------------
 -- eat: drink when thirsty, otherwise eat the food that lowers hunger most. With no drink in the bag
--- and thirst over THIRST_DRINK_MIN, walk to clean water within State.WATER_RADIUS and drink there.
+-- and thirst over THIRST_DRINK_MIN, walk to clean water within State.waterRadius (20 tiles, 60 when
+-- hungry or thirsty) and drink there.
 -- Ends: the action finishes, or fails when there is nothing to eat or drink (or the water cannot be reached).
 
 local eat = {}
@@ -1798,6 +1807,7 @@ function eat.start(run, player)
         for _, water in ipairs(State.findWater(player)) do
             if drinkFromWater(run, player, water) then
                 run.kind, run.itemName = 'drink', 'water'
+                run.timeoutMs = Skills.eatWaterTimeoutMs(water.dist)
                 log(string.format('eat: drink from a water source %.1f tiles away', water.dist))
                 return nil
             end

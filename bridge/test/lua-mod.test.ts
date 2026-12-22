@@ -3678,8 +3678,10 @@ describe('M3: state for Jev and the horde kit (tsk_34)', () => {
 
 describe('loot looks farther when no container is within 8 tiles (tsk_43)', () => {
   // A world with containers at CONTAINERS["x,y"] (each { explored, items }), a free square beside each.
+  // Not hungry or thirsty, so the far search stays at 40 tiles (100 when in need: tsk_44 tests).
   const WORLD = String.raw`
     CONTAINERS = {}
+    function PLAYER:getStats() return { get = function() return 0.1 end } end
     function getCell()
       return {
         getZombieList = function() return LIST(ZOMBIES) end,
@@ -3733,7 +3735,7 @@ describe('loot looks farther when no container is within 8 tiles (tsk_43)', () =
         logged = LOG[#LOG] }
     `) as Record<string, unknown>;
     expect(out).toMatchObject({ status: 'running', x: 124, y: 100, timeoutMs: 15000 + 25 * 1500 });
-    expect(out).toMatchObject({ t5: 30000, t40: 75000, t80: 90000 });
+    expect(out).toMatchObject({ t5: 30000, t40: 75000, t80: 135000 });
     expect(out.logged).toBe('[JevPlays] loot: nothing within 8 tiles; walking to a container 25.0 tiles away (timeout 52 s)');
   });
 
@@ -3847,6 +3849,7 @@ describe('hungry or thirsty: loot goes for food first, eat drinks from clean wat
   it('state.json gives the nearest clean water; tainted water and water past 20 tiles do not count', () => {
     const out = runLua(`
       ${WORLD}
+      NEEDS.hunger, NEEDS.thirst = 0.1, 0.2   -- thirsty icon not yet shown: the 20-tile search
       WATER['104,100'] = { tainted = true }
       WATER['130,100'] = {}
       local none = State.build(PLAYER, {}).world.waterSourceTiles
@@ -3876,6 +3879,62 @@ describe('hungry or thirsty: loot goes for food first, eat drinks from clean wat
     expect(out).toEqual({
       drank: { status: 'running', walked: 106, queued: 'ISTakeWaterAction', log: '[JevPlays] eat: drink from a water source 6.0 tiles away' },
       dry: { status: 'failed', reason: 'nothing to eat or drink' },
+    });
+  });
+
+  it('hungry or thirsty: containers count up to 100 tiles off and water up to 60; state.json says how far it looked', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['190,100'] = {}        -- 90 tiles east
+      WATER['100,150'] = {}             -- 50 tiles south
+      NEEDS.hunger, NEEDS.thirst = 0.1, 0.1
+      local fed = State.build(PLAYER, {}).world
+      NEEDS.hunger = 0.47
+      local hungry = State.build(PLAYER, {}).world
+      return {
+        fed = { count = fed.unlootedContainersNearby, c = fed.containerSearchTiles, w = fed.waterSearchTiles, water = fed.waterSourceTiles or 'nil' },
+        hungry = { count = hungry.unlootedContainersNearby, nearest = hungry.nearestContainerTiles, c = hungry.containerSearchTiles,
+          w = hungry.waterSearchTiles, water = hungry.waterSourceTiles },
+      }
+    `);
+    expect(out).toEqual({
+      fed: { count: 0, c: 40, w: 20, water: 'nil' },
+      hungry: { count: 1, nearest: 90, c: 100, w: 60, water: 50 },
+    });
+  });
+
+  it('hungry: loot walks to a container 90 tiles off with a 150 s timeout; with none reachable it names 100 tiles', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['190,100'] = {}
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      local walking = { status = run.status, x = run.walk and run.walk.target.x, timeoutMs = run.timeoutMs }
+      AdjacentFreeTileFinder = { Find = function() return nil end }
+      CONTAINERS['150,100'] = {}
+      local stuck = Skills.start('loot', PLAYER, 0, 2)
+      return { walking = walking, stuck = { status = stuck.status, reason = stuck.reason }, t100 = Skills.lootTimeoutMs(100) }
+    `);
+    expect(out).toEqual({
+      walking: { status: 'running', x: 189, timeoutMs: 15000 + 90 * 1500 },
+      stuck: { status: 'failed', reason: 'no reachable container within 100 tiles' },
+      t100: 165000,
+    });
+  });
+
+  it('thirsty: eat walks to water 50 tiles off, and its timeout grows to the walk (60 s near, 105 s at 50 tiles)', () => {
+    const out = runLua(`
+      ${WORLD}
+      WATER['100,150'] = {}
+      luautils.walkAdjObject = function() return true end
+      ISTakeWaterAction = { new = function() return { isStarted = function() return true end } end }
+      NEEDS.hunger, NEEDS.thirst = 0.1, 0.55
+      local run = Skills.start('eat', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 61000)
+      return { status = run.status, timeoutMs = run.timeoutMs, log = LOG[#LOG], t5 = Skills.eatWaterTimeoutMs(5), t60 = Skills.eatWaterTimeoutMs(60) }
+    `);
+    expect(out).toEqual({
+      status: 'running', timeoutMs: 105000, log: '[JevPlays] eat: drink from a water source 50.0 tiles away',
+      t5: 60000, t60: 120000,
     });
   });
 

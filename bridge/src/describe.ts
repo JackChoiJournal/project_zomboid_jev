@@ -72,7 +72,7 @@ export function describeNeeds(s: GameState): string[] {
     const w = s.world.waterSourceTiles;
     lines.push(
       w == null
-        ? 'No clean water (sink, tap, bath or barrel) within 20 tiles.'
+        ? `No clean water (sink, tap, bath or barrel) within ${s.world.waterSearchTiles ?? 20} tiles.`
         : `Clean water (sink, tap, bath or barrel) ${Math.round(w)} ${Math.round(w) === 1 ? 'tile' : 'tiles'} away; eat drinks from it.`,
     );
   }
@@ -139,13 +139,14 @@ export function describeState(s: GameState, ctx: DescribeContext = {}): string {
   ].join('\n');
 }
 
-/** Where loot could go: within 8 tiles, or when none is, within 40 (tsk_43). */
+/** Where loot could go: within 8 tiles, or when none is, within 40 (tsk_43; 100 when hungry or thirsty, tsk_44). */
 export function describeContainers(s: GameState): string {
   const n = s.world.unlootedContainersNearby;
   const d = s.world.nearestContainerTiles;
-  if (d == null) return n === 0 ? 'No unsearched container within 40 tiles.' : `${plural(n, 'unsearched container')} nearby.`;
+  const far = s.world.containerSearchTiles ?? 40;
+  if (d == null) return n === 0 ? `No unsearched container within ${far} tiles.` : `${plural(n, 'unsearched container')} nearby.`;
   const tiles = `${Math.round(d)} ${Math.round(d) === 1 ? 'tile' : 'tiles'}`;
-  if (d > 8) return `No unsearched container within 8 tiles; ${plural(n, 'unsearched container')} within 40 tiles, the nearest ${tiles} away.`;
+  if (d > 8) return `No unsearched container within 8 tiles; ${plural(n, 'unsearched container')} within ${far} tiles, the nearest ${tiles} away.`;
   return `${plural(n, 'unsearched container')} nearby, the nearest ${tiles} away.`;
 }
 

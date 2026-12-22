@@ -112,6 +112,21 @@ describe('containers up to 40 tiles off (tsk_43)', () => {
   });
 });
 
+describe('hungry or thirsty: the description names the wider search (tsk_44, cnv_154)', () => {
+  it('says 100 tiles for containers and 60 for water when state.json says so; 40 and 20 without the fields', () => {
+    const s = makeState(1, { player: { hunger: 0.47, thirst: 0.55 }, inventory: { food: 0, drinks: 0 } });
+    const wide = StateSchema.parse({
+      ...s,
+      world: { ...s.world, unlootedContainersNearby: 0, nearestContainerTiles: null, containerSearchTiles: 100, waterSearchTiles: 60 },
+    });
+    expect(describeContainers(wide)).toBe('No unsearched container within 100 tiles.');
+    expect(describeNeeds(wide)).toContain('No clean water (sink, tap, bath or barrel) within 60 tiles.');
+    const found = StateSchema.parse({ ...wide, world: { ...wide.world, unlootedContainersNearby: 1, nearestContainerTiles: 90 } });
+    expect(describeContainers(found)).toBe('No unsearched container within 8 tiles; 1 unsearched container within 100 tiles, the nearest 90 tiles away.');
+    expect(unusableSkills(found).has('loot')).toBe(false);
+  });
+});
+
 describe('hunger, thirst and water (tsk_44)', () => {
   const st = (hunger: number, thirst: number, food: number, drinks: number, water: number | null = null) => {
     const s = makeState(1, { player: { hunger, thirst }, inventory: { food, drinks } });

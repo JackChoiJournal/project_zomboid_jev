@@ -43,6 +43,10 @@ export const StateSchema = z.object({
     nearestContainerTiles: z.number().nonnegative().nullish(),
     // tsk_44: how far the nearest clean water (sink, tap, bath, barrel) within 20 tiles is; absent when none.
     waterSourceTiles: z.number().nonnegative().nullish(),
+    // tsk_44 (cnv_154): how far the far container count and the water scan looked: 40 and 20 tiles,
+    // 100 and 60 when hungry or thirsty. Absent from older mods (then 40 and 20).
+    containerSearchTiles: z.number().int().positive().nullish(),
+    waterSearchTiles: z.number().int().positive().nullish(),
   }),
   // TEST ONLY: the result of the last `npm run cmd -- testkit` since the game loaded.
   testkit: z.object({ seq: z.number().int().positive(), result: z.string() }).nullish(),

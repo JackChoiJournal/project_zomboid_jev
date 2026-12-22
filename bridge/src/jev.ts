@@ -34,8 +34,8 @@ export const SKILL_QUESTION =
 export const SKILL_CRITERIA = {
   flee: 'Run away from the zombies to a free spot 10-15 tiles away; ends when there, when no zombie is within 20 tiles, or after 15 s.',
   fight: 'Attack the nearest zombie with the melee weapon in hand or the best one in the bag, one zombie at a time; ends when no zombie is within 6 tiles, or after 20 s.',
-  loot: 'Walk to the nearest unsearched container (within 8 tiles, or up to 40 tiles away when none is nearer; when hungry or thirsty, fridges and kitchen containers first) and take its food and drinks, then melee weapons.',
-  eat: 'Eat or drink something from the inventory, whichever of hunger and thirst is higher; with no drink carried, walk to clean water (sink, tap, bath or barrel) within 20 tiles and drink there.',
+  loot: 'Walk to the nearest unsearched container (within 8 tiles, or up to 40 tiles away when none is nearer, 100 when hungry or thirsty; when hungry or thirsty, fridges and kitchen containers first) and take its food and drinks, then melee weapons.',
+  eat: 'Eat or drink something from the inventory, whichever of hunger and thirst is higher; with no drink carried, walk to clean water (sink, tap, bath or barrel) within 20 tiles (60 when hungry or thirsty) and drink there.',
 } as const satisfies Record<JevSkill, string>;
 
 export const DANGER_QUESTION = 'Is the survivor in immediate danger of being bitten or killed?';

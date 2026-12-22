@@ -22,6 +22,18 @@ State.CONTAINER_FAR_RADIUS = CONTAINER_FAR_RADIUS
 local WATER_RADIUS = 20
 local WATER_EVERY_MS = 5000
 State.WATER_RADIUS = WATER_RADIUS
+-- Hungry or thirsty (above NEED_MIN, the game's "Hungry"/"Thirsty" icons), loot and eat look
+-- farther: containers within CONTAINER_NEED_RADIUS and water within WATER_NEED_RADIUS (tsk_44,
+-- cnv_154: outdoors with nothing within 40 tiles the character stood very hungry and thirsty).
+-- Only squares the game has loaded count; those scans are 201x201 and 121x121 squares, so
+-- state.json repeats them at most every NEED_SCAN_EVERY_MS.
+local NEED_MIN = 0.25
+local CONTAINER_NEED_RADIUS = 100
+local WATER_NEED_RADIUS = 60
+local NEED_SCAN_EVERY_MS = 10000
+State.NEED_MIN = NEED_MIN
+State.CONTAINER_NEED_RADIUS = CONTAINER_NEED_RADIUS
+State.WATER_NEED_RADIUS = WATER_NEED_RADIUS
 
 -- Containers the loot skill has finished, keyed by "x,y,z,index". Filled from M2 on.
 State.lootedContainers = State.lootedContainers or {}
@@ -70,6 +82,22 @@ end
 function State.needs(player)
     local stats = player:getStats()
     return stat(stats, CharacterStat.HUNGER), stat(stats, CharacterStat.THIRST)
+end
+
+--- True when hunger or thirst is above NEED_MIN (the game shows its first icon).
+function State.inNeed(player)
+    local ok, hunger, thirst = pcall(State.needs, player)
+    return ok and math.max(hunger or 0, thirst or 0) > NEED_MIN
+end
+
+--- How far loot looks when nothing is within CONTAINER_RADIUS: 40 tiles, 100 when hungry or thirsty.
+function State.containerFarRadius(player)
+    return State.inNeed(player) and CONTAINER_NEED_RADIUS or CONTAINER_FAR_RADIUS
+end
+
+--- How far eat looks for clean water: 20 tiles, 60 when hungry or thirsty.
+function State.waterRadius(player)
+    return State.inNeed(player) and WATER_NEED_RADIUS or WATER_RADIUS
 end
 
 -- World coordinates: north is -y, east is +x.
@@ -263,14 +291,15 @@ function State.findContainers(player, radius)
 end
 
 --- The containers loot picks from: those within CONTAINER_RADIUS, or when there are none, those
--- within CONTAINER_FAR_RADIUS. Nearest first, entries as in findContainers.
+-- within State.containerFarRadius (40 tiles, 100 when hungry or thirsty). Nearest first, entries as in findContainers.
 function State.findLootTargets(player)
     local near = State.findContainers(player, CONTAINER_RADIUS)
     if #near > 0 then return near end
-    return State.findContainers(player, CONTAINER_FAR_RADIUS)
+    return State.findContainers(player, State.containerFarRadius(player))
 end
 
--- The last wide count, reused for CONTAINER_FAR_EVERY_MS: { atMs, count, nearest }.
+-- The last wide count, reused for CONTAINER_FAR_EVERY_MS (NEED_SCAN_EVERY_MS for the 100-tile
+-- one) while the radius stays the same: { atMs, radius, count, nearest }.
 local farCount = nil
 
 local function nowMs()
@@ -285,14 +314,16 @@ local function countContainers(player)
     local near = State.findContainers(player, CONTAINER_RADIUS)
     if #near > 0 then
         farCount = nil
-        return { count = #near, nearest = near[1].dist }
+        return { count = #near, nearest = near[1].dist, radius = State.containerFarRadius(player) }
     end
     local now = nowMs()
-    if not farCount or now - farCount.atMs >= CONTAINER_FAR_EVERY_MS then
-        local far = State.findContainers(player, CONTAINER_FAR_RADIUS)
-        farCount = { atMs = now, count = #far, nearest = far[1] and far[1].dist or nil }
+    local radius = State.containerFarRadius(player)
+    local every = radius > CONTAINER_FAR_RADIUS and NEED_SCAN_EVERY_MS or CONTAINER_FAR_EVERY_MS
+    if not farCount or farCount.radius ~= radius or now - farCount.atMs >= every then
+        local far = State.findContainers(player, radius)
+        farCount = { atMs = now, radius = radius, count = #far, nearest = far[1] and far[1].dist or nil }
     end
-    return { count = farCount.count, nearest = farCount.nearest }
+    return { count = farCount.count, nearest = farCount.nearest, radius = radius }
 end
 
 local function isCleanWater(obj, sq)
@@ -303,10 +334,11 @@ local function isCleanWater(obj, sq)
     return ok and yes == true
 end
 
---- Clean water the player could drink from within radius on the player's floor, nearest first.
+--- Clean water the player could drink from within radius (default State.waterRadius: 20 tiles,
+-- 60 when hungry or thirsty) on the player's floor, nearest first.
 -- Each entry: { object, square, key, dist }.
 function State.findWater(player, radius)
-    radius = radius or WATER_RADIUS
+    radius = radius or State.waterRadius(player)
     local cell = getCell()
     local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
     local found = {}
@@ -330,16 +362,19 @@ function State.findWater(player, radius)
     return found
 end
 
--- The last water scan, reused for WATER_EVERY_MS: { atMs, nearest }.
+-- The last water scan, reused for WATER_EVERY_MS (NEED_SCAN_EVERY_MS for the 60-tile one) while
+-- the radius stays the same: { atMs, radius, nearest }.
 local waterScan = nil
 
 local function nearestWater(player)
     local now = nowMs()
-    if not waterScan or now - waterScan.atMs >= WATER_EVERY_MS then
-        local w = State.findWater(player)
-        waterScan = { atMs = now, nearest = w[1] and w[1].dist or nil }
+    local radius = State.waterRadius(player)
+    local every = radius > WATER_RADIUS and NEED_SCAN_EVERY_MS or WATER_EVERY_MS
+    if not waterScan or waterScan.radius ~= radius or now - waterScan.atMs >= every then
+        local w = State.findWater(player, radius)
+        waterScan = { atMs = now, radius = radius, nearest = w[1] and w[1].dist or nil }
     end
-    return waterScan.nearest
+    return waterScan.nearest, radius
 end
 
 function State.forgetWater()
@@ -354,15 +389,19 @@ end
 local function readWorld(player)
     local gt = getGameTime()
     local containers = section('containers', function() return countContainers(player) end, { count = 0 })
+    local waterRadius = section('waterRadius', function() return State.waterRadius(player) end, WATER_RADIUS)
     return {
         hour = gt:getHour(),
         isNight = gt:isNight(),
         unlootedContainersNearby = containers.count,
         nearestContainerTiles = containers.nearest and math.floor(containers.nearest * 10 + 0.5) / 10 or nil,
+        -- How far the container count and the water scan looked (tsk_44: farther when hungry or thirsty).
+        containerSearchTiles = containers.radius or CONTAINER_FAR_RADIUS,
         waterSourceTiles = section('water', function()
             local d = nearestWater(player)
             return d and math.floor(d * 10 + 0.5) / 10 or nil
         end, nil),
+        waterSearchTiles = waterRadius,
     }
 end
 
