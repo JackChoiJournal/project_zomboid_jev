@@ -1,14 +1,22 @@
+// npm start        auto mode (M3): ask Jev about each new state and send it the skill it picks.
+// npm run watch    print each state only (M1/M2); skills are sent by hand with npm run cmd.
+// In both, `npm run cmd -- <skill|scenario|testkit|...>` still works from another terminal.
 import 'dotenv/config';
-import { ConfigError, loadConfig } from './config.js';
+import { Autopilot } from './autopilot.js';
+import { ConfigError, loadAutopilotConfig, loadConfig } from './config.js';
+import { createJevClient } from './jev.js';
 import { describeSkillChange, formatState } from './format.js';
 import { newScenarioLines } from './scenario.js';
 import { describeTestkitChange } from './testkit.js';
 import { watchState } from './watcher.js';
 
 function main() {
+  const auto = !process.argv.slice(2).includes('--watch');
   let config;
+  let autoConfig;
   try {
     config = loadConfig();
+    if (auto) autoConfig = loadAutopilotConfig();
   } catch (err) {
     if (err instanceof ConfigError) {
       console.error(`[bridge] ${err.message}`);
@@ -19,7 +27,25 @@ function main() {
 
   console.log(`[bridge] watching ${config.stateFile}${config.usePolling ? ` (polling every ${config.pollIntervalMs} ms)` : ''}`);
   console.log('[bridge] waiting for the JevPlays mod to write state; load a game with the mod enabled.');
-  console.log('[bridge] send a skill from another terminal: npm run cmd -- <flee|fight|loot|eat|wait>');
+  let autopilot: Autopilot | null = null;
+  if (autoConfig) {
+    autopilot = new Autopilot({
+      client: createJevClient({ apiKey: autoConfig.apiKey, model: autoConfig.model, timeoutMs: autoConfig.settings.timeoutMs }),
+      actionFile: config.actionFile,
+      logFile: autoConfig.logFile,
+      settings: autoConfig.settings,
+    });
+    autopilot.start();
+    const st = autoConfig.settings;
+    console.log(`[bridge] AUTO mode: asking ${autoConfig.model} about each new state; decisions -> ${autoConfig.logFile}`);
+    console.log(
+      `[bridge] switch confidence ${st.threshold}, timeout ${st.timeoutMs} ms, ${st.maxFailures} failures -> wait, a skill sent by hand holds Jev ${st.manualHoldMs / 1000} s`,
+    );
+    console.log('[bridge] only print state, no Jev: npm run watch');
+  } else {
+    console.log('[bridge] WATCH mode: printing state only, Jev is not asked.');
+  }
+  console.log('[bridge] send a skill by hand from another terminal: npm run cmd -- <flee|fight|loot|eat|wait>');
 
   // Half-written files are expected about once in a while; only report repeated problems.
   let skipsInARow = 0;
@@ -40,7 +66,11 @@ function main() {
       lastTestkit = state.testkit;
       for (const line of newScenarioLines(lastScenario, state.scenario)) console.log(line);
       lastScenario = state.scenario;
-      console.log(formatState(state));
+      if (autopilot) {
+        autopilot.onState(state).catch((err) => console.error('[jev] loop failed:', err));
+      } else {
+        console.log(formatState(state));
+      }
     },
     onSkip: (result) => {
       if (result.kind === 'same-seq') return;
@@ -53,7 +83,10 @@ function main() {
   });
 
   const stop = () => {
-    void watcher.close().then(() => process.exit(0));
+    void Promise.all([watcher.close(), autopilot?.stop()]).then(() => {
+      if (autopilot) console.log(`[bridge] stopped; ${autopilot.calls} Jev calls this run`);
+      process.exit(0);
+    });
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);

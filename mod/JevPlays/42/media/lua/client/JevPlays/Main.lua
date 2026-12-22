@@ -62,6 +62,8 @@ local function writeState(player, now)
     state.ts = now
     state.testkit = JevPlays.testkit
     state.scenario = JevPlays.scenario
+    -- M3: the bridge does not ask Jev while a scenario runs (it owns the character then).
+    state.scenarioRunning = Scenario.running()
 
     local text = Json.encode(state)
     -- createIfNull = true, append = false: overwrite the whole file each time.
@@ -120,7 +122,7 @@ local function readTestkit(player)
     local cmd = TestKit.parse(text, JevPlays.lastTestkitSeq)
     if not cmd then return end
     JevPlays.lastTestkitSeq = cmd.seq
-    local result = TestKit.run(player, cmd.kit, cmd.range)
+    local result = TestKit.run(player, cmd.kit, cmd.range, cmd.count)
     print('[JevPlays] testkit: ' .. result)
     local line = TestKit.bannerLine(cmd.kit, result)
     if line then pcall(Banner.set, { line }, TestKit.BANNER_MS, getTimestampMs()) end

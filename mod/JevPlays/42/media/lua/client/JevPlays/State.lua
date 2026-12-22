@@ -176,7 +176,17 @@ local function readInventory(player)
         local maxC = held:getConditionMax()
         condition = (maxC and maxC > 0) and clamp01(held:getCondition() / maxC) or 0
     end
-    return { food = counts.food, drinks = counts.drinks, weapon = weapon, weaponCondition = condition }
+    -- M3: melee weapons fight could take up, other than the one in hand (the same test as
+    -- Skills' isMeleeWeapon: a HandWeapon, not broken, not a firearm), so Jev knows fight has one.
+    local melee = 0
+    local okM, found = pcall(function()
+        return player:getInventory():getAllEvalRecurse(function(item)
+            return item ~= held and instanceof(item, 'HandWeapon') and not item:isBroken() and not item:isAimedFirearm()
+        end)
+    end)
+    if okM and found then melee = found:size() end
+    return { food = counts.food, drinks = counts.drinks, weapon = weapon, weaponCondition = condition,
+        meleeWeapons = melee }
 end
 
 -- Key of a container in State.lootedContainers: "x,y,z,objectIndex,containerIndex".

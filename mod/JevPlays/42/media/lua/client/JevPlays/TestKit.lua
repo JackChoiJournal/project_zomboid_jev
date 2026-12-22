@@ -6,6 +6,12 @@
 -- Kits: gun, emptygun, melee, all, clear (weapons), and two that keep a test going (Rescue.lua):
 --   revive     heal the player fully (wounds, bites, infection) and clear zombies within 10 tiles;
 --   nozombies  clear zombies within `range` tiles (`npm run cmd -- clearzombies [n]`).
+-- And one for the M3 check that Jev runs from a crowd (tsk_34):
+--   horde      spawn `count` zombies (12 when left out) 6-12 tiles off, spread over the half
+--              circle in front of the player, coming for it (`npm run cmd -- horde [n]`):
+--   seq=1765467000123
+--   count=15
+--   kit=horde
 -- This is not a skill: it is not in Action.SKILLS and never reaches the skill list Jev picks from.
 -- Every item it adds is marked in its modData, so `clear` takes back only what testkit added.
 -- Item names are from the B42 scripts (media/scripts/generated/items/weapon.txt, normal.txt).
@@ -21,8 +27,12 @@ TestKit.MARK = 'JevPlaysTestkit'
 -- No kit name is a prefix of another, so a cut-off kit line never reads as a different kit
 -- (that is why clearzombies is `nozombies` here: `clear` would be a prefix of it).
 TestKit.KITS = { gun = true, emptygun = true, melee = true, all = true, clear = true, revive = true,
-    nozombies = true }
+    nozombies = true, horde = true }
 TestKit.REVIVE_RANGE = 10   -- revive clears zombies this close, as a scenario does before it starts
+TestKit.HORDE_COUNT = 12    -- zombies horde spawns when no count is given
+TestKit.HORDE_MAX = 40      -- most one horde command spawns
+TestKit.HORDE_MIN_DIST, TestKit.HORDE_MAX_DIST = 6, 12
+TestKit.HORDE_ARC = 180     -- degrees: the half circle in front, so there is a way out behind
 
 -- What each kit adds: { full type, function that sets the item up (or nil) }.
 local ITEMS = {
@@ -59,13 +69,18 @@ function TestKit.parse(text, lastSeq)
     local seq = values.seq and string.match(values.seq, '^%d+$') and tonumber(values.seq)
     local kit = values.kit
     if not seq or seq <= 0 or not kit or not TestKit.KITS[kit] then return nil, 'incomplete' end
+    local count = nil
+    if values.count then
+        count = string.match(values.count, '^%d+$') and tonumber(values.count)
+        if not count or count < 1 or count > TestKit.HORDE_MAX then return nil, 'incomplete' end
+    end
     local range = nil
     if values.range then
         range = string.match(values.range, '^%d+$') and tonumber(values.range)
         if not range or range < 1 or range > Rescue.MAX_RANGE then return nil, 'incomplete' end
     end
     if lastSeq and seq <= lastSeq then return nil, 'stale' end
-    return { seq = seq, kit = kit, range = range }
+    return { seq = seq, kit = kit, range = range, count = count }
 end
 
 local function isMarked(item)
@@ -129,9 +144,47 @@ local function noZombies(player, range)
         range)
 end
 
+--- Spawn count zombies 6-12 tiles off, spread over the half circle the player faces, each told
+--- about the player so it comes. Squares that are blocked or water are passed over (a farther
+--- one on the same line is tried). Returns how many the game spawned.
+local function horde(player, count)
+    count = count or TestKit.HORDE_COUNT
+    local fwd = player:getForwardDirection()
+    local base = math.atan2(fwd:getY(), fwd:getX())
+    local px, py, pz = player:getX(), player:getY(), math.floor(player:getZ())
+    local cell = getCell()
+    local spread = TestKit.HORDE_MAX_DIST - TestKit.HORDE_MIN_DIST
+    local spawned = 0
+    for i = 1, count do
+        -- Evenly over the arc, from one end to the other; distances step through 6..12.
+        local frac = count == 1 and 0.5 or (i - 1) / (count - 1)
+        local a = base + math.rad((frac - 0.5) * TestKit.HORDE_ARC)
+        local start = TestKit.HORDE_MIN_DIST + ((i - 1) * 3) - math.floor(((i - 1) * 3) / (spread + 1)) * (spread + 1)
+        for k = 0, spread do
+            local d = start + k
+            if d > TestKit.HORDE_MAX_DIST then d = d - spread - 1 end
+            local x, y = math.floor(px + math.cos(a) * d), math.floor(py + math.sin(a) * d)
+            local sq = cell:getGridSquare(x, y, pz)
+            if sq and sq:isFree(false) and not sq:isWaterSquare() then
+                local list = addZombiesInOutfit(x, y, pz, 1, nil, 50, false, false, false, false, false, false, 1.0)
+                if list and list:size() > 0 then
+                    local z = list:get(0)
+                    z:getModData()[TestKit.MARK] = 'horde'
+                    pcall(function() z:spotted(player, true) end)
+                    pcall(function() z:pathToCharacter(player) end)
+                    spawned = spawned + 1
+                end
+                break
+            end
+        end
+    end
+    return spawned
+end
+TestKit.horde = horde
+
 --- Carry out one kit. Returns the result line (without the "[JevPlays] testkit: " prefix).
---- `range` is for nozombies only.
-function TestKit.run(player, kit, range)
+--- `range` is for nozombies only; `count` for horde only.
+function TestKit.run(player, kit, range, count)
     if Rescue.isDead(player) then
         return (kit == 'nozombies' and 'clearzombies' or kit) .. ' failed: ' .. Rescue.DEAD_ADVICE
     end
@@ -139,6 +192,12 @@ function TestKit.run(player, kit, range)
         if kit == 'clear' then return clear(player) end
         if kit == 'revive' then return revive(player) end
         if kit == 'nozombies' then return noZombies(player, range) end
+        if kit == 'horde' then
+            local asked = count or TestKit.HORDE_COUNT
+            local n = horde(player, asked)
+            return string.format('horde spawned %d of %d zombies %d-%d tiles off', n, asked, TestKit.HORDE_MIN_DIST,
+                TestKit.HORDE_MAX_DIST)
+        end
         return add(player, kit)
     end)
     if ok then return result end
@@ -147,9 +206,14 @@ end
 
 TestKit.BANNER_MS = 6000   -- a revive / clearzombies result stays on the banner this long
 
---- The banner line for a testkit result (tsk_28): revive and clearzombies only; nil for the
+--- The banner line for a testkit result (tsk_28): revive, clearzombies and horde; nil for the
 --- item kits, which scenarios use quietly. { text, color }.
 function TestKit.bannerLine(kit, result)
+    if kit == 'horde' then
+        local Banner = require('JevPlays/Banner')
+        local failed = string.find(result, ' failed: ', 1, true) or string.find(result, 'spawned 0 of', 1, true)
+        return { text = result, color = failed and Banner.RED or Banner.GREEN }
+    end
     if kit ~= 'revive' and kit ~= 'nozombies' then return nil end
     local name = kit == 'revive' and 'revive' or 'clearzombies'
     local Banner = require('JevPlays/Banner')

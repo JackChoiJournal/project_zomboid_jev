@@ -3,19 +3,22 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Reads Project Zomboid state written by the JevPlays mod and sends it commands (M2: print state, send skills by hand).",
+  "description": "Reads Project Zomboid state written by the JevPlays mod and sends it commands (M3: asks Jev which skill to run; M2 manual commands still work).",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "tsx src/index.ts",
+    "watch": "tsx src/index.ts --watch",
     "dev": "tsx watch src/index.ts",
     "cmd": "tsx src/cmd.ts",
     "deploy": "tsx src/deploy.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke": "tsx src/smoke.ts"
   },
   "dependencies": {
+    "@typesafe-ai/sdk": "^0.7.0",
     "chokidar": "^6.0.1",
     "dotenv": "^18.0.10",
     "zod": "^4.6.7"
