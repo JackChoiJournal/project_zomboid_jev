@@ -4029,3 +4029,159 @@ describe('explore walks one leg toward the heading the bridge sent (tsk_46)', ()
     expect(src).toMatch(/Skills\.start\(cmd\.skill, player, now, cmd\.seq, cmd\)/);
   });
 });
+
+describe('zombies that noticed the player, loot avoiding zombies, and sneak (tsk_45)', () => {
+  // Containers at CONTAINERS["x,y"] as in the tsk_43 tests; the player at 100.5,100.5, not hungry.
+  const WORLD = String.raw`
+    CONTAINERS = {}
+    function PLAYER:getStats() return { get = function() return 0.1 end } end
+    function getCell()
+      return {
+        getZombieList = function() return LIST(ZOMBIES) end,
+        getGridSquare = function(_, x, y)
+          local s = SQUARE(x, y)
+          local c = CONTAINERS[x .. ',' .. y]
+          function s:DistToProper(o) local dx, dy = self.x - o.x, self.y - o.y; return math.sqrt(dx * dx + dy * dy) end
+          function s:getObjects()
+            if not c then return LIST({}) end
+            local box = {
+              isExplored = function() return c.explored == true end,
+              getItems = function() return LIST(c.items or {}) end,
+              getType = function() return 'crate' end,
+            }
+            return LIST({ { getContainerCount = function() return 1 end, getContainerByIndex = function() return box end } })
+          end
+          return s
+        end,
+      }
+    end
+    function PLAYER:getCurrentSquare() return SQUARE(math.floor(self.x), math.floor(self.y)) end
+    function PLAYER:setSneaking(v) self.sneaking = v end
+    AdjacentFreeTileFinder = { Find = function(sq) return SQUARE(sq.x - 1, sq.y) end }
+    getGameTime = function() return { getHour = function() return 6 end, isNight = function() return false end } end
+    -- a zombie whose target is the player: it has noticed it
+    function NOTICING(x, y) local z = ZOMBIE(x, y); function z:getTarget() return PLAYER end; return z end
+    local State = require('JevPlays/State')
+    local Skills = require('JevPlays/Skills')
+  `;
+
+  it('state.json says which zombies noticed the player (their target is the player) and how many', () => {
+    const out = runLua(`
+      ${WORLD}
+      ZOMBIE(100.5, 91.5)                  -- 9 tiles north, walking about
+      local other = ZOMBIE(110.5, 100.5)   -- 10 tiles east, after something else
+      function other:getTarget() return {} end
+      NOTICING(100.5, 104.5)               -- 4 tiles south, coming
+      return State.build(PLAYER, {}).threats
+    `);
+    expect(out).toEqual({
+      countWithin20: 3,
+      noticedCount: 1,
+      nearest: [
+        { dist: 4, dir: 'S', noticed: true },
+        { dist: 9, dir: 'N', noticed: false },
+        { dist: 10, dir: 'E', noticed: false },
+      ],
+    });
+  });
+
+  it('loot takes the container away from the zombies when two are about as near', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['105,100'] = {}           -- 4.5 east, a zombie right next to it
+      CONTAINERS['100,106'] = {}           -- 5.5 south, nobody near
+      ZOMBIE(106.5, 100.5)
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      return { x = run.target.square:getX(), y = run.target.square:getY(),
+        penalty = Skills.zombiePenalty(run.target, {}) }
+    `);
+    expect(out).toEqual({ x: 100, y: 106, penalty: 0 });
+  });
+
+  it('with no zombie near, loot still takes the nearest', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['105,100'] = {}
+      CONTAINERS['100,106'] = {}
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      return { x = run.target.square:getX(), y = run.target.square:getY() }
+    `);
+    expect(out).toEqual({ x: 105, y: 100 });
+  });
+
+  it('sneak crouches and goes round an unnoticed zombie on the way, then is done next to the container', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['115,100'] = {}           -- 14.5 tiles east; the walk ends beside it at 114,100
+      ZOMBIE(107.5, 100.5)                 -- halfway, on the straight way, has not noticed
+      local run = Skills.start('sneak', PLAYER, 0, 1)
+      local first = { status = run.status, sneaking = PLAYER.sneaking, x = run.walk.target.x, y = run.walk.target.y,
+        timeoutMs = run.timeoutMs }
+      FINISH_QUEUE()                       -- at the point round the zombie
+      Skills.update(run, PLAYER, 5000)
+      local second = { x = run.walk.target.x, y = run.walk.target.y }
+      FINISH_QUEUE()
+      PLAYER.x, PLAYER.y = 114.5, 100.5
+      Skills.update(run, PLAYER, 15000)
+      local r = { first = first, second = second, status = run.status, reason = run.reason, sneaking = PLAYER.sneaking }
+      PLAYER.x, PLAYER.y = 100.5, 100.5
+      return r
+    `) as { first: { status: string; sneaking: boolean; x: number; y: number; timeoutMs: number }; second: { x: number; y: number }; status: string; reason: string; sneaking: boolean };
+    expect(out.first.status).toBe('running');
+    expect(out.first.sneaking).toBe(true);
+    expect(Math.abs(out.first.y - 100)).toBeGreaterThanOrEqual(5); // to the side of the zombie, not through it
+    expect(out.first.timeoutMs).toBe(20000 + 15 * 3000);
+    expect(out.second).toEqual({ x: 114, y: 100 });
+    expect(out.status).toBe('done');
+    expect(out.reason).toBe('next to the container, not noticed');
+    expect(out.sneaking).toBe(false); // stands up when it ends
+  });
+
+  it('sneak fails as soon as a zombie notices the player, and does not start when one already has', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['115,100'] = {}
+      local z = ZOMBIE(100.5, 109.5)
+      local run = Skills.start('sneak', PLAYER, 0, 1)
+      local started = run.status
+      function z:getTarget() return PLAYER end
+      Skills.update(run, PLAYER, 1000)
+      local again = Skills.start('sneak', PLAYER, 2000, 2)
+      return { started = started, status = run.status, reason = run.reason, sneaking = PLAYER.sneaking,
+        again = again.status, againReason = again.reason }
+    `);
+    expect(out).toEqual({
+      started: 'running',
+      status: 'failed',
+      reason: 'noticed by a zombie 9.0 tiles away',
+      sneaking: false,
+      again: 'failed',
+      againReason: 'a zombie 9.0 tiles away has noticed the survivor',
+    });
+  });
+
+  it('sneak with no zombie near is done at once; with no container it fails', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['115,100'] = {}
+      local calm = Skills.start('sneak', PLAYER, 0, 1)
+      CONTAINERS = {}
+      ZOMBIE(100.5, 109.5)
+      local none = Skills.start('sneak', PLAYER, 0, 2)
+      return { calm = calm.status .. ': ' .. calm.reason, none = none.status .. ': ' .. none.reason }
+    `);
+    expect(out).toEqual({ calm: 'done: no zombie within 20', none: 'failed: no container to sneak to' });
+  });
+
+  it('flee replacing sneak stands the player up', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['115,100'] = {}
+      ZOMBIE(100.5, 109.5)
+      local run = Skills.start('sneak', PLAYER, 0, 1)
+      Skills.stop(run, PLAYER, 1000)
+      return { sneaking = PLAYER.sneaking, status = run.status }
+    `);
+    expect(out).toEqual({ sneaking: false, status: 'failed' });
+  });
+});

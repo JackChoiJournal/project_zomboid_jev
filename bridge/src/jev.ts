@@ -2,13 +2,16 @@
 // JevClient interface, so the unit tests run with a fake client and never call the API.
 //
 // One systemOne call per decision carries two questions:
-//   skill   a Choice: which skill to run next (flee, fight, loot, eat);
+//   skill   a Choice: which skill to run next (flee, fight, loot, eat, sneak);
 //   danger  a Noul: is the character in immediate danger. Only logged (for the M4 panel); it
 //           does not change the decision.
 import { choice, noul, TypeSafeClient } from '@typesafe-ai/sdk';
 
-/** The skills Jev picks from. wait is not one: the bridge writes it only when Jev keeps failing. */
-export const JEV_SKILLS = ['flee', 'fight', 'loot', 'eat'] as const;
+/**
+ * The skills Jev picks from. wait is not one: the bridge writes it only when Jev keeps failing.
+ * sneak is the fifth (tsk_45, Jack's choice "A+B" in cnv_146).
+ */
+export const JEV_SKILLS = ['flee', 'fight', 'loot', 'eat', 'sneak'] as const;
 export type JevSkill = (typeof JEV_SKILLS)[number];
 
 export interface JevAnswer {
@@ -34,8 +37,9 @@ export const SKILL_QUESTION =
 export const SKILL_CRITERIA = {
   flee: 'Run away from the zombies to a free spot 10-15 tiles away; ends when there, when no zombie is within 20 tiles, or after 15 s.',
   fight: 'Attack the nearest zombie with the melee weapon in hand or the best one in the bag, one zombie at a time; ends when no zombie is within 6 tiles, or after 20 s.',
-  loot: 'Walk to the nearest unsearched container (within 8 tiles, or up to 40 tiles away when none is nearer, 100 when hungry or thirsty; when hungry or thirsty, fridges and kitchen containers first) and take its food and drinks, then melee weapons.',
+  loot: 'Walk to the nearest unsearched container (within 8 tiles, or up to 40 tiles away when none is nearer, 100 when hungry or thirsty; when hungry or thirsty, fridges and kitchen containers first; a container with zombies near it counts as farther) and take its food and drinks, then melee weapons.',
   eat: 'Eat or drink something from the inventory, whichever of hunger and thirst is higher; with no drink carried, walk to clean water (sink, tap, bath or barrel) within 20 tiles (60 when hungry or thirsty) and drink there.',
+  sneak: 'Crouch and walk slowly to the container loot would go to, going round the zombies that have not noticed the survivor; ends next to the container, when a zombie notices the survivor, or when no zombie is within 20 tiles.',
 } as const satisfies Record<JevSkill, string>;
 
 export const DANGER_QUESTION = 'Is the survivor in immediate danger of being bitten or killed?';

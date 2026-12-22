@@ -79,9 +79,34 @@ export function describeNeeds(s: GameState): string[] {
   return lines;
 }
 
+const zombieText = (z: GameState['threats']['nearest'][number]) => `${z.dist.toFixed(1)} tiles ${DIR_WORDS[z.dir] ?? z.dir}`;
+
+/**
+ * tsk_45: zombies that noticed the survivor apart from those that have not, e.g.
+ * "Zombies: 3 within 20 tiles, none has noticed the survivor. Nearest: 9.0 tiles north, ..." or
+ * "Zombies: 3 within 20 tiles. 1 has noticed the survivor and is coming: 4.0 tiles south. 2 have not noticed it: ...".
+ */
+function describeNoticed(s: GameState, noticed: number): string {
+  const n = s.threats.countWithin20;
+  const seen = s.threats.nearest.filter((z) => z.noticed === true);
+  const unseen = s.threats.nearest.filter((z) => z.noticed !== true);
+  const within3 = s.threats.nearest.filter((z) => z.dist <= 3).length;
+  const close = within3 > 0 ? ` ${plural(within3, 'zombie')} within 3 tiles.` : '';
+  if (noticed === 0) {
+    const first = unseen[0]?.dist;
+    const far = first !== undefined && first > FAR_TILES ? ` All of them are far away (more than ${FAR_TILES} tiles).` : '';
+    return `Zombies: ${plural(n, 'zombie')} within 20 tiles, none has noticed the survivor. Nearest: ${unseen.map(zombieText).join(', ') || 'unknown'}.${close}${far}`;
+  }
+  const coming = `${noticed} ${noticed === 1 ? 'has' : 'have'} noticed the survivor and ${noticed === 1 ? 'is' : 'are'} coming${seen.length ? `: ${seen.map(zombieText).join(', ')}` : ''}.`;
+  const rest = n - noticed;
+  const others = rest > 0 ? ` ${rest} ${rest === 1 ? 'has' : 'have'} not noticed it${unseen.length ? `: ${unseen.map(zombieText).join(', ')}` : ''}.` : '';
+  return `Zombies: ${plural(n, 'zombie')} within 20 tiles. ${coming}${others}${close}`;
+}
+
 export function describeThreats(s: GameState): string {
   const n = s.threats.countWithin20;
   if (n === 0) return 'Zombies: none within 20 tiles.';
+  if (s.threats.noticedCount != null) return describeNoticed(s, s.threats.noticedCount);
   const near = s.threats.nearest
     .map((z) => `${z.dist.toFixed(1)} tiles ${DIR_WORDS[z.dir] ?? z.dir}`)
     .join(', ');
@@ -161,6 +186,7 @@ export function stateSummary(s: GameState) {
     hunger: s.player.hunger,
     thirst: s.player.thirst,
     zombies: s.threats.countWithin20,
+    noticed: s.threats.noticedCount ?? null,
     nearest: s.threats.nearest[0]?.dist ?? null,
     weapon: s.inventory.weapon ?? null,
     weaponCondition: s.inventory.weaponCondition ?? null,

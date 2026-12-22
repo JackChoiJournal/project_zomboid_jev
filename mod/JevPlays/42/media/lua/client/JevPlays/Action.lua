@@ -11,7 +11,7 @@ local Action = {}
 
 Action.FILE = 'JevPlays/action.txt'
 
-Action.SKILLS = { flee = true, fight = true, loot = true, eat = true, wait = true, explore = true }
+Action.SKILLS = { flee = true, fight = true, loot = true, eat = true, sneak = true, wait = true, explore = true }
 
 local function trim(s)
     return (string.match(s, '^%s*(.-)%s*$'))

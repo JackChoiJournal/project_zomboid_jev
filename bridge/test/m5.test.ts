@@ -77,12 +77,12 @@ describe('unusable skills', () => {
     expect([...unusableSkills(makeState(1))]).toEqual([]);
     const empty = makeState(1, { threats: calm, inventory: { food: 0, drinks: 0 } });
     expect([...unusableSkills(StateSchema.parse({ ...empty, world: { ...empty.world, unlootedContainersNearby: 0 } }))].sort()).toEqual(
-      ['eat', 'fight', 'flee', 'loot'],
+      ['eat', 'fight', 'flee', 'loot', 'sneak'],
     );
   });
 
   it('a pick with nothing to work on goes to a usable stand-in, else wait (M5 run: fled from nobody)', () => {
-    const probs = { flee: 0.45, fight: 0.05, loot: 0.1, eat: 0.4 };
+    const probs = { flee: 0.45, fight: 0.05, loot: 0.1, eat: 0.4, sneak: 0 };
     const a = { choice: 'flee' as const, confidence: 0.45, probabilities: probs };
     const unusable = unusableSkills(makeState(1, { threats: calm }));
     expect(decide({ current: run('wait', 10), answer: a, threshold: 0.6, unusable })).toEqual({ act: true, skill: 'eat', reason: 'unusable' });

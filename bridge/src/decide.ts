@@ -12,6 +12,8 @@
 //   - the current skill is wait or explore (wait never ends by itself, the mod starts in it, and
 //     explore is only the stand-in for it) -> treated as idle: take the target;
 //   - the target is flee                       -> always, at once;
+//   - the current skill is sneak and a zombie has noticed the survivor (tsk_45) -> treated as idle,
+//     so flee or fight takes over at once (the mod also ends sneak when it is noticed);
 //   - the current skill is still running       -> switch only to a different skill, and only when
 //                                                 Jev's confidence in it is at least the threshold;
 //                                                 a running skill is never stopped for wait.
@@ -40,15 +42,35 @@ export interface DecideInput {
   unusable?: ReadonlySet<JevSkill>;
   /** tsk_46: send explore where the target would be wait (canExplore in explore.ts). */
   canExplore?: boolean;
+  /** tsk_45: a zombie has noticed the survivor (threats.noticedCount > 0). */
+  noticed?: boolean;
 }
 
-/** Skills that have nothing to work on in this state: sending them would end or fail at once. */
-export function unusableSkills(s: GameState): Set<JevSkill> {
+/** tsk_45: with no zombie noticing the survivor, flee is unusable unless one is this near (UNNOTICED_SAFE_TILES). */
+export const UNNOTICED_SAFE_TILES = 5;
+
+/** Zombies within 20 tiles that noticed the survivor; null when the mod does not say (older mods). */
+export function noticedCount(s: GameState): number | null {
+  return s.threats.noticedCount ?? null;
+}
+
+/**
+ * Skills that have nothing to work on in this state: sending them would end or fail at once.
+ * tsk_45: with zombies near that have not noticed the survivor, none closer than unnoticedSafeTiles,
+ * flee is unusable too (Jack, cnv_132 msg_18: it fled from zombies that had not seen it); sneak needs a
+ * zombie near, none noticing, and a container to go to.
+ */
+export function unusableSkills(s: GameState, unnoticedSafeTiles = UNNOTICED_SAFE_TILES): Set<JevSkill> {
   const out = new Set<JevSkill>();
+  const noticed = noticedCount(s);
+  const nearest = s.threats.nearest[0]?.dist;
   if (s.threats.countWithin20 === 0) {
     out.add('flee');
     out.add('fight');
+  } else if (noticed === 0 && nearest !== undefined && nearest > unnoticedSafeTiles) {
+    out.add('flee');
   }
+  if (s.threats.countWithin20 === 0 || (noticed ?? 0) > 0 || s.world.unlootedContainersNearby === 0) out.add('sneak');
   if (s.world.unlootedContainersNearby === 0) out.add('loot');
   // tsk_44: with nothing carried, eat still drinks from clean water near by when thirsty.
   const water = s.world.waterSourceTiles != null && s.player.thirst > THIRST_DRINK_MIN;
@@ -74,6 +96,7 @@ export function decide({
   minFallbackProbability = 0.2,
   unusable = new Set(),
   canExplore = false,
+  noticed = false,
 }: DecideInput): Decision {
   let target: Skill = answer.choice;
   let confidence = answer.confidence;
@@ -88,7 +111,11 @@ export function decide({
   const explore = target === 'wait' && canExplore;
   if (explore) target = 'explore';
 
-  const idle = current.status !== 'running' || current.name === 'wait' || current.name === 'explore';
+  const idle =
+    current.status !== 'running' ||
+    current.name === 'wait' ||
+    current.name === 'explore' ||
+    (current.name === 'sneak' && noticed);
   if (current.status === 'running' && current.name === target) return { act: false, reason: why ?? 'same' };
   if (idle) return { act: true, skill: target, reason: explore ? 'explore' : (why ?? 'idle') };
   if (target === 'wait' || target === 'explore') return { act: false, reason: why ?? 'same' };

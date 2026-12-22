@@ -24,6 +24,8 @@ export function clearChange(prev: GameState, next: GameState): string | null {
   const a = prev.threats.countWithin20;
   const b = next.threats.countWithin20;
   if ((a === 0) !== (b === 0) || Math.abs(a - b) >= COUNT_STEP) return 'zombie count';
+  // tsk_45: a zombie noticing the survivor (or all losing it) can call for flee or fight at once.
+  if (((prev.threats.noticedCount ?? 0) === 0) !== ((next.threats.noticedCount ?? 0) === 0)) return 'noticed';
   const pn = prev.threats.nearest[0]?.dist;
   const nn = next.threats.nearest[0]?.dist;
   if (band(pn) !== band(nn)) return 'nearest zombie';

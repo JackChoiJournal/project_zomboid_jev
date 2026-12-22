@@ -135,6 +135,7 @@ export function loadAutopilotConfig(env: NodeJS.ProcessEnv = process.env, bridge
     ),
     reaskMs: numberSetting(env, 'REASK_SEC', d.reaskMs / 1000, (n) => n >= 0.5, 'a number >= 0.5') * 1000,
     waitReaskMs: numberSetting(env, 'WAIT_REASK_SEC', d.waitReaskMs / 1000, (n) => n >= 0.5, 'a number >= 0.5') * 1000,
+    unnoticedSafeTiles: numberSetting(env, 'UNNOTICED_SAFE_TILES', d.unnoticedSafeTiles, (n) => n >= 0, 'a number >= 0'),
     explore: {
       legTiles: numberSetting(env, 'EXPLORE_LEG_TILES', d.explore.legTiles, (n) => n >= 8 && n <= 60, 'a number from 8 to 60'),
       headingTiles: numberSetting(env, 'EXPLORE_HEADING_TILES', d.explore.headingTiles, (n) => n >= 10, 'a number >= 10'),

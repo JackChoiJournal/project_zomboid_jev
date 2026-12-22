@@ -24,7 +24,12 @@ export const StateSchema = z.object({
   }),
   threats: z.object({
     countWithin20: z.number().int().nonnegative(),
-    nearest: z.array(z.object({ dist: z.number().nonnegative(), dir: z.enum(DIRECTIONS) })),
+    // tsk_45: zombies within 20 tiles whose target is the player (they noticed it and come for it),
+    // and the same per zombie in nearest. Absent from older mods.
+    noticedCount: z.number().int().nonnegative().nullish(),
+    nearest: z.array(
+      z.object({ dist: z.number().nonnegative(), dir: z.enum(DIRECTIONS), noticed: z.boolean().nullish() }),
+    ),
   }),
   inventory: z.object({
     food: z.number().int().nonnegative(),
@@ -55,7 +60,7 @@ export const StateSchema = z.object({
   // TEST ONLY (M3): a scenario is running, so the autopilot stays out of its way.
   scenarioRunning: z.boolean().nullish(),
   skill: z.object({
-    name: z.enum(['flee', 'fight', 'loot', 'eat', 'wait', 'explore', 'travel']),
+    name: z.enum(['flee', 'fight', 'loot', 'eat', 'sneak', 'wait', 'explore', 'travel']),
     status: z.enum(['running', 'done', 'failed']),
     elapsedSec: z.number().nonnegative(),
   }),

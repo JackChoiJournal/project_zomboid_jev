@@ -24,9 +24,17 @@ export interface ExploreSettings {
 
 export const DEFAULT_EXPLORE: ExploreSettings = { legTiles: 30, headingTiles: 150, headingMs: 300000 };
 
-/** Explore instead of wait: no zombie within 20 tiles and every Jev skill unusable or cooling. */
-export function canExplore(s: GameState, blocked: ReadonlySet<JevSkill>): boolean {
-  return s.threats.countWithin20 === 0 && JEV_SKILLS.every((k) => blocked.has(k));
+/**
+ * Explore instead of wait: every Jev skill unusable or cooling, and no zombie coming for the survivor:
+ * none within 20 tiles, or (tsk_45) none of them has noticed it and none is within unnoticedSafeTiles.
+ * fight does not count then: an unnoticed zombie is no reason to stand still.
+ */
+export function canExplore(s: GameState, blocked: ReadonlySet<JevSkill>, unnoticedSafeTiles = 5): boolean {
+  const calm = s.threats.countWithin20 === 0;
+  const unnoticed =
+    !calm && s.threats.noticedCount === 0 && (s.threats.nearest[0]?.dist ?? 0) > unnoticedSafeTiles;
+  if (!calm && !unnoticed) return false;
+  return JEV_SKILLS.every((k) => blocked.has(k) || (unnoticed && k === 'fight'));
 }
 
 export type HeadingChange = 'first' | 'distance' | 'time' | 'failed' | null;

@@ -139,9 +139,17 @@ local function readPlayer(player)
     }
 end
 
+--- True when the zombie has spotted the player: the game sets its target to the player then
+--- (IsoZombie.getTarget, set in spotted()). A zombie walking toward a noise has no target. tsk_45.
+function State.zombieNoticed(z, player)
+    local ok, target = pcall(function() return z:getTarget() end)
+    return ok and target ~= nil and target == player
+end
+
 local function readThreats(player)
     local px, py, pz = player:getX(), player:getY(), player:getZ()
     local found = {}
+    local noticed = 0
     local zombies = getCell():getZombieList()
     for i = 0, zombies:size() - 1 do
         local z = zombies:get(i)
@@ -149,7 +157,9 @@ local function readThreats(player)
             local dx, dy = z:getX() - px, z:getY() - py
             local dist = math.sqrt(dx * dx + dy * dy)
             if dist <= THREAT_RADIUS then
-                found[#found + 1] = { dist = dist, dx = dx, dy = dy }
+                local seen = State.zombieNoticed(z, player)
+                if seen then noticed = noticed + 1 end
+                found[#found + 1] = { dist = dist, dx = dx, dy = dy, noticed = seen }
             end
         end
     end
@@ -157,9 +167,9 @@ local function readThreats(player)
     local nearest = Json.array()
     for i = 1, math.min(NEAREST_COUNT, #found) do
         local f = found[i]
-        nearest[i] = { dist = math.floor(f.dist * 10 + 0.5) / 10, dir = compass(f.dx, f.dy) }
+        nearest[i] = { dist = math.floor(f.dist * 10 + 0.5) / 10, dir = compass(f.dx, f.dy), noticed = f.noticed }
     end
-    return { countWithin20 = #found, nearest = nearest }
+    return { countWithin20 = #found, noticedCount = noticed, nearest = nearest }
 end
 
 -- Something that quenches thirst: a drink food item, or an open container of a beverage or clean water.
@@ -410,7 +420,7 @@ function State.build(player, skill)
     return {
         player = section('player', function() return readPlayer(player) end, {}),
         threats = section('threats', function() return readThreats(player) end,
-            { countWithin20 = 0, nearest = Json.array() }),
+            { countWithin20 = 0, noticedCount = 0, nearest = Json.array() }),
         inventory = section('inventory', function() return readInventory(player) end,
             { food = 0, drinks = 0 }),
         world = section('world', function() return readWorld(player) end, {}),

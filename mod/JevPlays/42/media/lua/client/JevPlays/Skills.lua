@@ -1,4 +1,4 @@
--- The skills the bridge can ask for: flee, fight, loot, eat, wait, explore.
+-- The skills the bridge can ask for: flee, fight, loot, eat, sneak, wait, explore.
 -- Each skill queues the game's own timed actions (ISTimedActionQueue) and pathfinding;
 -- nothing simulates key presses. Classes were checked against the Build 42 game Lua
 -- (media/lua/client/TimedActions, media/lua/shared/TimedActions, luautils).
@@ -23,7 +23,7 @@ Skills.WEAPON_ORDER = { 'melee' }
 Skills.FIGHT_RANGE = 6
 
 -- Real-time limits from the plan. eat has none in the plan; 60 s only keeps it from hanging.
-Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000, explore = 60000 }
+Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000, sneak = 60000, explore = 60000 }
 
 local FLEE_SAFE_RADIUS = 20
 local FLEE_MIN_DIST, FLEE_MAX_DIST = 10, 15
@@ -1625,18 +1625,52 @@ local function isFoodPlace(c)
 end
 Skills.isFoodPlace = isFoodPlace
 
---- Candidates in the order loot tries them: nearest first, but when hungry or thirsty a food
--- place counts as LOOT_FOOD_BONUS tiles nearer.
+-- tsk_45: a container with a standing zombie within LOOT_ZOMBIE_AVOID tiles counts as farther:
+-- LOOT_ZOMBIE_PENALTY tiles for each tile the zombie is inside that distance (a zombie next to it
+-- adds about 12 tiles), so of two containers about as near, loot takes the one away from zombies.
+Skills.LOOT_ZOMBIE_AVOID = 8
+Skills.LOOT_ZOMBIE_PENALTY = 1.5
+local LOOT_ZOMBIE_SCAN = 120 -- zombies this far from the player are looked at for the penalty
+
+--- Standing zombies near enough to matter for loot's choice: { x, y }.
+local function lootZombies(player)
+    local out = {}
+    local ok = pcall(function()
+        for _, f in ipairs(zombiesNear(player, LOOT_ZOMBIE_SCAN)) do
+            if f.kind == 'standing' then out[#out + 1] = { x = f.zombie:getX(), y = f.zombie:getY() } end
+        end
+    end)
+    return ok and out or {}
+end
+
+--- Extra tiles a container counts as because of the zombies near it.
+function Skills.zombiePenalty(c, zeds)
+    local x, y = c.square:getX() + 0.5, c.square:getY() + 0.5
+    local extra = 0
+    for _, z in ipairs(zeds) do
+        local dx, dy = z.x - x, z.y - y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d < Skills.LOOT_ZOMBIE_AVOID then extra = extra + (Skills.LOOT_ZOMBIE_AVOID - d) * Skills.LOOT_ZOMBIE_PENALTY end
+    end
+    return extra
+end
+
+--- Candidates in the order loot tries them: nearest first; when hungry or thirsty a food place
+-- counts as LOOT_FOOD_BONUS tiles nearer; a container near zombies counts as farther (tsk_45).
 local function lootOrder(player, candidates)
     local hunger, thirst = State.needs(player)
-    if math.max(hunger, thirst) <= Skills.LOOT_NEED_MIN then return candidates, false end
+    local hungry = math.max(hunger, thirst) > Skills.LOOT_NEED_MIN
+    local zeds = lootZombies(player)
+    if not hungry and #zeds == 0 then return candidates, false end
     for _, c in ipairs(candidates) do
-        c.food = isFoodPlace(c)
-        c.score = c.dist - (c.food and Skills.LOOT_FOOD_BONUS or 0)
+        c.food = hungry and isFoodPlace(c)
+        c.zombies = #zeds > 0 and Skills.zombiePenalty(c, zeds) or 0
+        c.score = c.dist - (c.food and Skills.LOOT_FOOD_BONUS or 0) + c.zombies
     end
     table.sort(candidates, function(a, b) return a.score < b.score end)
-    return candidates, true
+    return candidates, hungry
 end
+Skills.lootOrder = lootOrder
 
 local function isFoodOrDrink(item)
     return State.isFood(item) or State.isDrink(item)
@@ -1679,6 +1713,10 @@ function loot.start(run, player)
                 if hungry and c.food then
                     log(string.format('loot: hungry or thirsty; going to a %s %.1f tiles away first',
                         tostring(c.container:getType()), c.dist))
+                end
+                if c ~= candidates[1] or (c.zombies or 0) > 0 or (candidates[2] and (candidates[2].zombies or 0) > 0) then
+                    log(string.format('loot: going to a container %.1f tiles away (zombies near it count as %.1f tiles more)',
+                        c.dist, c.zombies or 0))
                 end
                 if c.dist > State.CONTAINER_RADIUS then
                     log(string.format('loot: nothing within %d tiles; walking to a container %.1f tiles away (timeout %d s)',
@@ -1852,6 +1890,130 @@ function eat.update(run)
 end
 
 ----------------------------------------------------------------------------------------------
+-- sneak (tsk_45, Jack's "A+B" in cnv_146): crouch (the game's sneaking, IsoPlayer.setSneaking, the
+-- same toggle as the crouch key) and walk to the container loot would go to (lootOrder: zombies near
+-- a container make it count as farther), going round the zombies that have not noticed the player:
+-- when one is within SNEAK_CLEARANCE tiles of the straight way there, the walk first goes to a point
+-- SNEAK_CLEARANCE + 1 tiles to its side. Crouched walking is slow, so the timeout is 20 s + 3 s a tile
+-- (30-180 s).
+-- Ends: done next to the container (loot then searches it), or when no zombie is within 20 tiles;
+-- failed when a zombie notices the player (its target is the player), when there is no container to
+-- go to, or when the way there cannot be walked.
+
+local sneak = {}
+
+Skills.SNEAK_CLEARANCE = 5
+local SNEAK_RADIUS = 20
+local SNEAK_TIMEOUT_BASE_MS, SNEAK_TIMEOUT_PER_TILE_MS = 20000, 3000
+local SNEAK_TIMEOUT_MIN_MS, SNEAK_TIMEOUT_MAX_MS = 30000, 180000
+
+function Skills.sneakTimeoutMs(dist)
+    local ms = SNEAK_TIMEOUT_BASE_MS + math.ceil(dist or 0) * SNEAK_TIMEOUT_PER_TILE_MS
+    return math.max(SNEAK_TIMEOUT_MIN_MS, math.min(SNEAK_TIMEOUT_MAX_MS, ms))
+end
+
+--- The nearest zombie within SNEAK_RADIUS that has noticed the player, or nil.
+local function noticedBy(player)
+    for _, f in ipairs(zombiesNear(player, SNEAK_RADIUS)) do
+        if State.zombieNoticed(f.zombie, player) then return f end
+    end
+    return nil
+end
+Skills.noticedBy = noticedBy
+
+local function setSneaking(player, on)
+    pcall(function() player:setSneaking(on) end)
+end
+
+--- A point to walk to first so the way from the player to (tx, ty) keeps SNEAK_CLEARANCE tiles from
+--- the zombies that have not noticed the player, or nil when the straight way already does.
+function Skills.sneakDetour(player, tx, ty, zeds)
+    local px, py = player:getX(), player:getY()
+    local vx, vy = tx - px, ty - py
+    local len2 = vx * vx + vy * vy
+    if len2 < 1 then return nil end
+    local worst, wd, cx, cy = nil, Skills.SNEAK_CLEARANCE, nil, nil
+    for _, f in ipairs(zeds) do
+        local zx, zy = f.zombie:getX(), f.zombie:getY()
+        local t = math.max(0, math.min(1, ((zx - px) * vx + (zy - py) * vy) / len2))
+        local qx, qy = px + vx * t, py + vy * t
+        local ex, ey = zx - qx, zy - qy
+        local d = math.sqrt(ex * ex + ey * ey)
+        if d < wd then worst, wd, cx, cy = f, d, qx, qy end
+    end
+    if not worst then return nil end
+    local zx, zy = worst.zombie:getX(), worst.zombie:getY()
+    local len = math.sqrt(len2)
+    -- away from the zombie, square to the way; both sides are tried, the zombie's far side first
+    local nx, ny = -vy / len, vx / len
+    if (cx - zx) * nx + (cy - zy) * ny < 0 then nx, ny = -nx, -ny end
+    local reach = Skills.SNEAK_CLEARANCE + 1
+    for _, side in ipairs({ 1, -1 }) do
+        local wx, wy = math.floor(zx + nx * side * reach), math.floor(zy + ny * side * reach)
+        local ok, sq = pcall(function() return getCell():getGridSquare(wx, wy, player:getZ()) end)
+        if ok and walkable(sq) then return sq end
+    end
+    return nil
+end
+
+function sneak.start(run, player)
+    local zeds = zombiesNear(player, SNEAK_RADIUS)
+    if #zeds == 0 then return 'done', 'no zombie within 20' end
+    local seen = noticedBy(player)
+    if seen then return 'failed', string.format('a zombie %.1f tiles away has noticed the survivor', seen.dist) end
+    local candidates = lootOrder(player, State.findLootTargets(player))
+    local tried = 0
+    for i = 1, #candidates do
+        local c = candidates[i]
+        if not Skills.unreachable[c.key] then
+            tried = tried + 1
+            if tried > LOOT_MAX_CANDIDATES then break end
+            local adjacent = c.square:DistToProper(player:getCurrentSquare()) < 2 and player:getCurrentSquare()
+                or AdjacentFreeTileFinder.Find(c.square, player)
+            if adjacent then
+                run.target, run.dest = c, adjacent
+                run.timeoutMs = Skills.sneakTimeoutMs(c.dist)
+                setSneaking(player, true)
+                local unseen = {}
+                for _, f in ipairs(zeds) do if f.kind == 'standing' then unseen[#unseen + 1] = f end end
+                run.waypoint = Skills.sneakDetour(player, adjacent:getX() + 0.5, adjacent:getY() + 0.5, unseen)
+                run.walk = ISWalkToTimedAction:new(player, run.waypoint or adjacent)
+                ISTimedActionQueue.add(run.walk)
+                log(string.format('sneak: to a container %.1f tiles away%s (timeout %d s)', c.dist,
+                    run.waypoint and string.format(', round a zombie by %d,%d', run.waypoint:getX(), run.waypoint:getY()) or '',
+                    math.floor(run.timeoutMs / 1000)))
+                return nil
+            end
+            Skills.unreachable[c.key] = true
+            State.forgetContainerCount()
+        end
+    end
+    return 'failed', 'no container to sneak to'
+end
+
+function sneak.update(run, player)
+    setSneaking(player, true)
+    local seen = noticedBy(player)
+    if seen then return 'failed', string.format('noticed by a zombie %.1f tiles away', seen.dist) end
+    if #zombiesNear(player, SNEAK_RADIUS) == 0 then return 'done', 'no zombie within 20' end
+    if queued(run.walk) then return nil end
+    if run.waypoint then
+        run.waypoint = nil
+        run.walk = ISWalkToTimedAction:new(player, run.dest)
+        ISTimedActionQueue.add(run.walk)
+        return nil
+    end
+    if run.target.square:DistToProper(player:getCurrentSquare()) < 2 then
+        return 'done', 'next to the container, not noticed'
+    end
+    return 'failed', 'could not reach the container'
+end
+
+function sneak.stop(run, player)
+    setSneaking(player, false)
+end
+
+----------------------------------------------------------------------------------------------
 -- wait: do nothing until the next command.
 
 local wait = {}
@@ -1973,7 +2135,7 @@ end
 
 ----------------------------------------------------------------------------------------------
 
-local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, wait = wait, explore = explore }
+local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, sneak = sneak, wait = wait, explore = explore }
 
 local function finish(run, player, now, status, reason)
     run.status = status

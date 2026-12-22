@@ -30,7 +30,7 @@ export function fakeRecord(opts: {
   time: string;
   from: GameState['skill'];
   choice: JevSkill | null;
-  probs?: [number, number, number, number];
+  probs?: [number, number, number, number] | [number, number, number, number, number];
   danger?: number;
   to?: JevSkill | 'wait' | 'explore' | null;
   reason?: string;
@@ -46,7 +46,7 @@ export function fakeRecord(opts: {
       : {
           choice: opts.choice,
           confidence: Math.max(...probs) - 0.1,
-          probabilities: Object.fromEntries(JEV_SKILLS.map((k, i) => [k, probs[i]!])) as Record<JevSkill, number>,
+          probabilities: Object.fromEntries(JEV_SKILLS.map((k, i) => [k, probs[i] ?? 0])) as Record<JevSkill, number>,
           danger: opts.danger ?? 0.3,
           model: 'jev-latest',
           inputTokens: opts.inputTokens ?? 180,

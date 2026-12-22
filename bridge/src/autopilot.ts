@@ -24,7 +24,7 @@ import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { nextSeq, parseAction, writeActionFile, type ActionCommand, type Skill } from './action.js';
 import { clearChange } from './change.js';
-import { decide, FAILED_AT_ONCE_SEC, unusableSkills, type Decision } from './decide.js';
+import { decide, FAILED_AT_ONCE_SEC, UNNOTICED_SAFE_TILES, unusableSkills, type Decision } from './decide.js';
 import { describeState, stateSummary } from './describe.js';
 import { canExplore, DEFAULT_EXPLORE, Heading, type ExploreSettings } from './explore.js';
 import { isJevSkill, JEV_SKILLS, type JevAnswer, type JevClient, type JevSkill } from './jev.js';
@@ -49,6 +49,8 @@ export interface AutopilotSettings {
   waitReaskMs: number;
   /** tsk_46: explore's leg and when its heading changes (EXPLORE_LEG_TILES, EXPLORE_HEADING_TILES/SEC). */
   explore: ExploreSettings;
+  /** tsk_45: with no zombie noticing the survivor, flee is unusable unless one is this near (UNNOTICED_SAFE_TILES). */
+  unnoticedSafeTiles: number;
 }
 
 export const DEFAULT_SETTINGS: AutopilotSettings = {
@@ -64,6 +66,7 @@ export const DEFAULT_SETTINGS: AutopilotSettings = {
   reaskMs: 5000,
   waitReaskMs: 10000,
   explore: DEFAULT_EXPLORE,
+  unnoticedSafeTiles: UNNOTICED_SAFE_TILES,
 };
 
 export interface AutopilotDeps {
@@ -106,7 +109,8 @@ export function formatDecisionLine(r: DecisionRecord): string {
   const s = r.state;
   const nearest = s.nearest != null ? ` (${s.nearest.toFixed(1)})` : '';
   const weapon = s.weapon ? `${s.weapon}${s.weaponCondition != null ? ` ${pct(s.weaponCondition)}` : ''}` : 'no weapon';
-  const head = `[jev] #${s.seq} hp ${pct(s.health)} zeds ${s.zombies}${nearest} ${weapon}`;
+  const seen = s.noticed ? ` ${s.noticed} noticed` : '';
+  const head = `[jev] #${s.seq} hp ${pct(s.health)} zeds ${s.zombies}${nearest}${seen} ${weapon}`;
   const heading = r.action?.skill === 'explore' && r.heading != null ? ` heading ${r.heading}` : '';
   const what =
     r.action != null
@@ -312,7 +316,8 @@ export class Autopilot {
 
     if (answer) {
       this.failures = 0;
-      const unusable = unusableSkills(state);
+      const safe = this.deps.settings.unnoticedSafeTiles;
+      const unusable = unusableSkills(state, safe);
       const decision = decide({
         current: state.skill,
         answer,
@@ -320,7 +325,8 @@ export class Autopilot {
         cooling: new Set(cooling.keys()),
         minFallbackProbability: this.deps.settings.minFallbackProbability,
         unusable,
-        canExplore: canExplore(state, new Set([...unusable, ...cooling.keys()])),
+        canExplore: canExplore(state, new Set([...unusable, ...cooling.keys()]), safe),
+        noticed: (state.threats.noticedCount ?? 0) > 0,
       });
       this.lastAsked = state;
       const extra: ActionCommand['extra'] = { confidence: answer.confidence.toFixed(2), source: 'jev' };
