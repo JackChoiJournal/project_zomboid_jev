@@ -56,6 +56,35 @@ describe('State.compass', () => {
   });
 });
 
+describe('State.isEdibleFood (what inventory.food counts and the eat skill eats)', () => {
+  it('counts only food the eat skill can eat now', () => {
+    const out = runLua(`
+      local function food(o)
+        return {
+          IsFood = function() return true end,
+          getHungChange = function() return o.hung or -0.1 end,
+          isRotten = function() return o.rotten or false end,
+          isFrozen = function() return o.frozen or false end,
+          isbDangerousUncooked = function() return o.raw or false end,
+          isCooked = function() return o.cooked or false end,
+          getRequireInHandOrInventory = function() return o.needs end,
+        }
+      end
+      local cases = {
+        food({}), food({ rotten = true }), food({ frozen = true }), food({ raw = true }),
+        food({ raw = true, cooked = true }), food({ needs = 'CanOpener' }), food({ hung = 0 }),
+      }
+      local out = {}
+      for _, item in ipairs(cases) do
+        out[#out + 1] = tostring(State.isEdibleFood(item)) .. '/' .. tostring(State.isFood(item))
+      end
+      return table.concat(out, ',')
+    `);
+    // fresh, rotten, frozen, raw, cooked raw, canned (needs an opener), not food
+    expect(out).toBe('true/true,false/true,false/true,false/true,true/true,false/true,false/false');
+  });
+});
+
 describe('mod Lua', () => {
   it('does not use the % operator (Kahlua gives negative results)', () => {
     for (const f of readdirSync(modDir).filter((n) => n.endsWith('.lua'))) {

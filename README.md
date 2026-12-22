@@ -133,7 +133,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 | `flee` | 讓 1–3 隻殭屍走到 10 格內 | `npm run cmd -- flee` | 角色往殭屍的反方向跑開；15 秒內出現 `[skill] flee: running -> done`（或逾時 `failed`）。|
 | `fight` | 手上或背包裡有近戰武器，殭屍在 6 格內（用 testkit 拿武器，見下一節） | `npm run cmd -- fight` | 殭屍打不到時角色先走過去，打得到才揮擊；倒地的用近戰武器打，沒有就踩。槍不會用（見上表）。殭屍倒地或離開 6 格後 `done`，最多 20 秒。|
 | `loot` | 站在有櫃子、冰箱的屋子裡，`containers` 大於 0 | `npm run cmd -- loot` | 角色走到最近的容器，把食物、飲料、武器拿進背包，`food`／`drink` 數字增加；`done` 後 `containers` 少 1。再下一次會去下一個容器。|
-| `eat` | 背包裡有食物或水瓶 | `npm run cmd -- eat` | 角色開始吃或喝，`hun` 或 `thi` 下降；動作做完後 `done`。背包空的時候立刻 `failed`。|
+| `eat` | 背包裡有現在能吃的食物（不是壞掉、冷凍、生的危險食物、要開罐器的罐頭；`food` 只算這些）或水瓶 | `npm run cmd -- eat` | 角色開始吃或喝，`hun` 或 `thi` 下降；動作做完後 `done`。背包空的時候立刻 `failed`。|
 | `wait` | 任何技能跑到一半 | `npm run cmd -- wait` | 原本的動作停下，`[skill] ... -> wait/running`。|
 
 另外測打斷：`loot` 走到一半時下 `flee`，預期角色立刻改成逃跑，終端機出現 `[skill] loot/running -> flee/running`。
@@ -173,6 +173,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
    - `danger`（Noul）：角色是不是處於立即危險。**只記錄**，給 M4 面板用，不影響決策；
 4. 決定要不要下新指令（`src/decide.ts`）：
    - 目前技能 `done` 或 `failed` → 採用 Jev 的選擇（同一個技能也會重下一次）；
+   - 例外：目前技能一開始就 `failed`（2 秒內，例如背包沒有能吃的東西、沒有武器），Jev 又選同一個 → 改下 Jev 機率第二高的技能，不然角色會一直原地失敗；
    - 目前是 `wait`（mod 一開始就是 `wait`，它不會自己結束）→ 當作閒著，採用 Jev 的選擇；
    - Jev 選 `flee` → 一律立刻執行；
    - 目前技能還在跑 → 只有 Jev 選了**不同**的技能、而且 confidence ≥ `SWITCH_CONFIDENCE`（預設 0.6）才換；
@@ -190,7 +191,7 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 [jev] #813 hp 30% zeds 14 (2.4) Baseball Bat 15% | flee .91 fight .04 loot .03 eat .02 | danger .70 | 188 ms | flee/running kept (same)
 ```
 
-最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）。
+最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）、`failed-at-once`（Jev 選的技能剛剛立刻失敗，改下第二名）。
 
 `decisions.jsonl` 每行一個 JSON：
 

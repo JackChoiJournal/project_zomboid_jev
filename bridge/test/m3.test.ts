@@ -96,6 +96,18 @@ describe('decide (the switch rule)', () => {
     });
   });
 
+  it('takes Jev`s next most likely skill when the one it chose just failed at once', () => {
+    const probs = { flee: 0.01, fight: 0.01, loot: 0.4, eat: 0.58 };
+    expect(decide({ name: 'eat', status: 'failed', elapsedSec: 0 }, 'eat', 0.58, T, probs)).toEqual({
+      act: true,
+      skill: 'loot',
+      reason: 'failed-at-once',
+    });
+    // a different skill after the failure, or one that failed after running a while, goes as chosen
+    expect(decide({ name: 'eat', status: 'failed', elapsedSec: 0 }, 'loot', 0.4, T, probs)).toEqual({ act: true, skill: 'loot', reason: 'idle' });
+    expect(decide({ name: 'fight', status: 'failed', elapsedSec: 20 }, 'fight', 0.6, T, probs)).toEqual({ act: true, skill: 'fight', reason: 'idle' });
+  });
+
   it('treats a running wait as idle', () => {
     expect(decide(running('wait'), 'loot', 0.2, T)).toEqual({ act: true, skill: 'loot', reason: 'idle' });
   });

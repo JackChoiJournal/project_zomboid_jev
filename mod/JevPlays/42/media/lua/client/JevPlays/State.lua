@@ -139,12 +139,26 @@ local function isFood(item)
     return item:IsFood() and item:getHungChange() < 0
 end
 
+-- Food the eat skill can eat now: not rotten or frozen, not dangerous raw, no can opener needed.
+-- inventory.food counts only these, so Jev is never told there is food the eat skill would refuse.
+local function isEdibleFood(item)
+    if not isFood(item) then return false end
+    if item:isRotten() or item:isFrozen() then return false end
+    if item:isbDangerousUncooked() and not item:isCooked() then return false end
+    if item:getRequireInHandOrInventory() then return false end -- needs a can opener and so on
+    return true
+end
+
 State.isDrink = function(item)
     local ok, result = pcall(isDrink, item)
     return ok and result
 end
 State.isFood = function(item)
     local ok, result = pcall(isFood, item)
+    return ok and result
+end
+State.isEdibleFood = function(item)
+    local ok, result = pcall(isEdibleFood, item)
     return ok and result
 end
 
@@ -157,7 +171,7 @@ local function countItems(container, counts, depth)
         if okDrink and drink then
             counts.drinks = counts.drinks + 1
         else
-            local okFood, food = pcall(isFood, item)
+            local okFood, food = pcall(isEdibleFood, item)
             if okFood and food then counts.food = counts.food + 1 end
         end
         if instanceof(item, 'InventoryContainer') then

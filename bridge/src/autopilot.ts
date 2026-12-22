@@ -248,7 +248,7 @@ export class Autopilot {
 
     if (answer) {
       this.failures = 0;
-      const decision = decide(state.skill, answer.choice, answer.confidence, this.deps.settings.threshold);
+      const decision = decide(state.skill, answer.choice, answer.confidence, this.deps.settings.threshold, answer.probabilities);
       const action = decision.act
         ? await this.write(decision.skill, { confidence: answer.confidence.toFixed(2), source: 'jev' })
         : null;

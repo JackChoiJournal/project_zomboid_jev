@@ -1675,16 +1675,7 @@ end
 
 local eat = {}
 
-local function isGoodFood(item)
-    if not State.isFood(item) then return false end
-    local ok, good = pcall(function()
-        if item:isRotten() or item:isFrozen() then return false end
-        if item:isbDangerousUncooked() and not item:isCooked() then return false end
-        if item:getRequireInHandOrInventory() then return false end -- needs a can opener and so on
-        return true
-    end)
-    return ok and good
-end
+local isGoodFood = State.isEdibleFood -- the same test State uses to count inventory.food
 
 local function bestFood(player)
     local items = player:getInventory():getAllEvalRecurse(isGoodFood)
