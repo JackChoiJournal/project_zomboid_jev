@@ -3,3 +3,4 @@ node_modules/
 logs/
 dist/
 *.log
+mod/JevPlays/42/media/lua/client/JevPlays/Build.lua

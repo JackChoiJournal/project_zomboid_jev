@@ -48,12 +48,21 @@ local function stat(stats, enum)
     return clamp01(v)
 end
 
+--- Hunger and thirst, 0-1, for the eat skill.
+function State.needs(player)
+    local stats = player:getStats()
+    return stat(stats, CharacterStat.HUNGER), stat(stats, CharacterStat.THIRST)
+end
+
 -- World coordinates: north is -y, east is +x.
 local DIRS = { 'E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE' }
 local function compass(dx, dy)
     if dx == 0 and dy == 0 then return 'N' end
     local angle = math.atan2(dy, dx) -- 0 = east, +pi/2 = south (y grows south)
-    local idx = math.floor((angle / (2 * math.pi)) * 8 + 0.5) % 8
+    local idx = math.floor((angle / (2 * math.pi)) * 8 + 0.5)
+    -- Not idx % 8: Kahlua's % keeps the sign of the dividend (Java), so north-side angles
+    -- (negative) would give a negative index and no direction.
+    idx = idx - math.floor(idx / 8) * 8
     return DIRS[idx + 1]
 end
 State.compass = compass
@@ -107,14 +116,19 @@ local function readThreats(player)
     return { countWithin20 = #found, nearest = nearest }
 end
 
+-- Something that quenches thirst: a drink food item, or an open container of a beverage or clean water.
 local function isDrink(item)
     if item:IsFood() and item:getThirstChange() < 0 and item:getHungChange() == 0 then
         return true
     end
     local fc = item:getFluidContainer()
-    if fc and not fc:isEmpty() then
+    if fc and not fc:isEmpty() and not item:isSealed() and not fc:isTaintedStatusKnown() then
         local fluid = fc:getPrimaryFluid()
         if fluid and fluid:isCategory(FluidCategory.Beverage) then
+            return true
+        end
+        local name = fluid and fluid:getFluidTypeString()
+        if name == 'Water' or name == 'CarbonatedWater' then
             return true
         end
     end
@@ -123,6 +137,15 @@ end
 
 local function isFood(item)
     return item:IsFood() and item:getHungChange() < 0
+end
+
+State.isDrink = function(item)
+    local ok, result = pcall(isDrink, item)
+    return ok and result
+end
+State.isFood = function(item)
+    local ok, result = pcall(isFood, item)
+    return ok and result
 end
 
 local function countItems(container, counts, depth)
@@ -156,12 +179,21 @@ local function readInventory(player)
     return { food = counts.food, drinks = counts.drinks, weapon = weapon, weaponCondition = condition }
 end
 
-local function countContainers(player)
+-- Key of a container in State.lootedContainers: "x,y,z,objectIndex,containerIndex".
+function State.containerKey(x, y, z, objectIndex, containerIndex)
+    return x .. ',' .. y .. ',' .. z .. ',' .. objectIndex .. ',' .. containerIndex
+end
+
+--- Containers within CONTAINER_RADIUS on the player's floor that loot has not finished and that
+-- may hold something (never opened, or not empty), nearest first.
+-- Each entry: { container, square, key, dist }.
+function State.findContainers(player, radius)
+    radius = radius or CONTAINER_RADIUS
     local cell = getCell()
     local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
-    local n = 0
-    for x = px - CONTAINER_RADIUS, px + CONTAINER_RADIUS do
-        for y = py - CONTAINER_RADIUS, py + CONTAINER_RADIUS do
+    local found = {}
+    for x = px - radius, px + radius do
+        for y = py - radius, py + radius do
             local sq = cell:getGridSquare(x, y, pz)
             if sq then
                 local objects = sq:getObjects()
@@ -170,17 +202,26 @@ local function countContainers(player)
                     local cc = obj:getContainerCount()
                     for c = 0, cc - 1 do
                         local container = obj:getContainerByIndex(c)
-                        local key = x .. ',' .. y .. ',' .. pz .. ',' .. i .. ',' .. c
+                        local key = State.containerKey(x, y, pz, i, c)
                         if container and not State.lootedContainers[key]
                             and (not container:isExplored() or container:getItems():size() > 0) then
-                            n = n + 1
+                            local dx, dy = x + 0.5 - player:getX(), y + 0.5 - player:getY()
+                            found[#found + 1] = {
+                                container = container, square = sq, key = key,
+                                dist = math.sqrt(dx * dx + dy * dy),
+                            }
                         end
                     end
                 end
             end
         end
     end
-    return n
+    table.sort(found, function(a, b) return a.dist < b.dist end)
+    return found
+end
+
+local function countContainers(player)
+    return #State.findContainers(player)
 end
 
 local function readWorld(player)

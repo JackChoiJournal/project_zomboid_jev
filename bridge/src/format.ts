@@ -22,3 +22,17 @@ export function formatState(s: GameState): string {
     `skill ${s.skill.name}/${s.skill.status} ${s.skill.elapsedSec}s`,
   ].join(' | ');
 }
+
+type SkillReport = GameState['skill'];
+
+/**
+ * A line to print when the skill or its status changed between two states, or null.
+ * The mod clears a finished skill only when the next command arrives, so each change shows once.
+ */
+export function describeSkillChange(prev: SkillReport | null, next: SkillReport): string | null {
+  if (prev && prev.name === next.name && prev.status === next.status) return null;
+  if (prev && prev.name === next.name && prev.status === 'running') {
+    return `[skill] ${next.name}: ${prev.status} -> ${next.status} after ${next.elapsedSec}s`;
+  }
+  return `[skill] ${prev ? `${prev.name}/${prev.status} -> ` : ''}${next.name}/${next.status}`;
+}
