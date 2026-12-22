@@ -2235,17 +2235,45 @@ local function exploreWalk(run, player, now)
     return false
 end
 
+-- tsk_49: the heading comes from State.exploreTarget first (A: the nearest house not visited, B: a
+-- road ahead), and only with neither from the bridge's heading (C: random, as tsk_46).
+local EXPLORE_WHAT = { house = 'the nearest house not visited', road = 'the road' }
+
 function explore.start(run, player, now)
     local o = run.opts or {}
-    run.heading = wrap(tonumber(o.heading) or randomHeading(), 360)
     run.leg = math.max(EXPLORE_LEG_MIN, math.min(EXPLORE_LEG_MAX, tonumber(o.leg) or Skills.EXPLORE_LEG))
+    local t = State.exploreTarget(player)
+    if t then
+        run.aim = t
+        run.heading = wrap(State.bearing(player:getX(), player:getY(), t.x, t.y), 360)
+        if t.kind == 'road' then State.roadHeading = run.heading else State.roadHeading = nil end
+        if t.kind == 'house' then run.leg = math.max(EXPLORE_LEG_MIN, math.min(run.leg, t.tiles)) end
+    else
+        run.heading = wrap(tonumber(o.heading) or randomHeading(), 360)
+    end
     run.tried, run.tries = {}, 0
     run.fromX, run.fromY = player:getX(), player:getY()
     if not exploreWalk(run, player, now) then
         return 'failed', 'no square to walk to toward the ' .. Skills.compassWord(run.heading)
     end
-    log(string.format('explore: walking %d tiles toward the %s (heading %d)', math.floor(run.leg),
-        Skills.compassWord(run.heading + run.turn), math.floor(run.heading)))
+    if t then
+        log(string.format('explore: walking %d tiles toward %s, %.0f tiles to the %s', math.floor(run.leg),
+            EXPLORE_WHAT[t.kind], t.tiles, Skills.compassWord(run.heading)))
+    else
+        log(string.format('explore: walking %d tiles toward the %s (heading %d, random)', math.floor(run.leg),
+            Skills.compassWord(run.heading + run.turn), math.floor(run.heading)))
+    end
+end
+
+--- tsk_49: a leg toward a house ended (done or failed): count it toward giving up on that house.
+function explore.stop(run, player)
+    if run.status ~= 'done' and run.status ~= 'failed' then return end
+    State.forgetExploreTarget()
+    local t = run.aim
+    if t and t.kind == 'house' and State.noteHouseLeg(player, t, run.status == 'failed') then
+        log(string.format('explore: gave up on a house %.0f tiles away (no nearer in %d legs)', t.tiles,
+            State.EXPLORE_HOUSE_STUCK_LEGS))
+    end
 end
 
 local function walked(run, player)

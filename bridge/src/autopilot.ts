@@ -100,6 +100,15 @@ export interface DecisionRecord {
   failuresInARow: number;
   /** tsk_46: the compass heading sent with an explore command. */
   heading?: number | null;
+  /** tsk_49: where that explore heads: a house (A), the road (B) or random (C, the heading above). */
+  explore?: { kind: 'house' | 'road' | 'random'; tiles: number | null } | null;
+}
+
+/** tsk_49: the explore target as the terminal says it. */
+export function exploreText(e: DecisionRecord['explore'], heading: number | null | undefined): string {
+  if (e?.kind === 'house') return ` to the nearest house ${e.tiles ?? '?'} tiles`;
+  if (e?.kind === 'road') return ' along the road';
+  return heading != null ? ` heading ${heading} (random)` : '';
 }
 
 /** Why a state was not asked about; returned for tests and the occasional notice. */
@@ -114,7 +123,7 @@ export function formatDecisionLine(r: DecisionRecord): string {
   const weapon = s.weapon ? `${s.weapon}${s.weaponCondition != null ? ` ${pct(s.weaponCondition)}` : ''}` : 'no weapon';
   const seen = s.noticed ? ` ${s.noticed} noticed` : '';
   const head = `[jev] #${s.seq} hp ${pct(s.health)} zeds ${s.zombies}${nearest}${seen} ${weapon}`;
-  const heading = r.action?.skill === 'explore' && r.heading != null ? ` heading ${r.heading}` : '';
+  const heading = r.action?.skill === 'explore' ? exploreText(r.explore, r.heading) : '';
   const what =
     r.action != null
       ? `${s.skill} -> ${r.action.skill}${heading} (${r.decision?.reason ?? r.kind}) seq ${r.action.seq}`
@@ -343,7 +352,11 @@ export class Autopilot {
         this.fleesInARow = action.skill === 'flee' && state.threats.countWithin20 > 0 ? this.fleesInARow + 1 : 0;
       }
       const heading = action?.skill === 'explore' ? (extra.heading as number) : null;
-      await this.record({ kind: 'decision', state, description, jev: answer, error: null, decision, action, latencyMs, heading });
+      const explore =
+        action?.skill === 'explore'
+          ? { kind: state.explore?.kind ?? 'random', tiles: state.explore?.tiles ?? null }
+          : null;
+      await this.record({ kind: 'decision', state, description, jev: answer, error: null, decision, action, latencyMs, heading, explore });
       return;
     }
 
@@ -367,7 +380,13 @@ export class Autopilot {
     return { seq, skill };
   }
 
-  private async record(r: Omit<DecisionRecord, 'time' | 'state' | 'failuresInARow' | 'heading'> & { state: GameState; heading?: number | null }) {
+  private async record(
+    r: Omit<DecisionRecord, 'time' | 'state' | 'failuresInARow' | 'heading' | 'explore'> & {
+      state: GameState;
+      heading?: number | null;
+      explore?: DecisionRecord['explore'];
+    },
+  ) {
     const line: DecisionRecord = {
       time: new Date(this.now()).toISOString(),
       kind: r.kind,
@@ -380,6 +399,7 @@ export class Autopilot {
       latencyMs: r.latencyMs,
       failuresInARow: this.failures,
       ...(r.heading != null ? { heading: r.heading } : {}),
+      ...(r.explore ? { explore: r.explore } : {}),
     };
     this.print(formatDecisionLine(line));
     try {

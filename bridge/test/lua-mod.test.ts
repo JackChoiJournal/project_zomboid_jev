@@ -4419,3 +4419,145 @@ describe('sleep lies down on a bed or sofa, else the floor, and wakes for zombie
     expect(runLua(`return require('JevPlays/Action').parse('seq=3\\nskill=sleep\\n', 2)`)).toEqual({ seq: 3, skill: 'sleep' });
   });
 });
+
+describe('explore heads for the nearest house not visited, then the road, then random (tsk_49, Jack "A->B->C")', () => {
+  // HOUSES = { { id, x, y, w, h, explored } } from the map; ROADS["x,y"] = true: a street floor there.
+  // The player stands at 100.5,100.5. Compass degrees: 0 north (y down), 90 east (x up).
+  const WORLD = String.raw`
+    HOUSES, ROADS, INSIDE = {}, {}, nil
+    ArrayList = { new = function()
+      local t = {}
+      return { add = function(_, v) t[#t + 1] = v end, size = function() return #t end, get = function(_, i) return t[i + 1] end }
+    end }
+    function DEF(h)
+      return { getID = function() return h.id end, getX = function() return h.x end, getY = function() return h.y end,
+        getX2 = function() return h.x + h.w end, getY2 = function() return h.y + h.h end,
+        isAllExplored = function() return h.explored == true end }
+    end
+    getWorld = function() return { getMetaGrid = function() return {
+      getBuildingsIntersecting = function(_, x, y, w, h, list)
+        for _, b in ipairs(HOUSES) do
+          if b.x + b.w >= x and b.x <= x + w and b.y + b.h >= y and b.y <= y + h then list:add(DEF(b)) end
+        end
+      end } end } end
+    function getCell()
+      return {
+        getZombieList = function() return LIST(ZOMBIES) end,
+        getGridSquare = function(_, x, y)
+          local s = SQUARE(x, y)
+          function s:getFloor()
+            local name = ROADS[x .. ',' .. y] and 'blends_street_01_48' or 'blends_natural_01_16'
+            return { getSprite = function() return { getName = function() return name end } end }
+          end
+          return s
+        end,
+      }
+    end
+    function PLAYER:getCurrentSquare()
+      local s = SQUARE(math.floor(self.x), math.floor(self.y))
+      function s:getBuilding() return INSIDE and { getDef = function() return DEF(INSIDE) end } or nil end
+      return s
+    end
+    local State = require('JevPlays/State')
+    local Skills = require('JevPlays/Skills')
+    function FRESH() State.forgetExploreTarget() end
+  `;
+
+  it('A: the nearest house not visited, from the map even when far off; state.json says so; the leg heads there', () => {
+    const out = runLua(`
+      ${WORLD}
+      HOUSES[1] = { id = 1, x = 180, y = 95, w = 10, h = 10 }     -- about 85 tiles east
+      HOUSES[2] = { id = 2, x = 95, y = 250, w = 10, h = 10 }     -- about 150 tiles south
+      HOUSES[3] = { id = 3, x = 500, y = 100, w = 10, h = 10 }    -- past 300
+      local e = State.build(PLAYER, {}).explore
+      local run = Skills.start('explore', PLAYER, 0, 1, { heading = 270, leg = 30 })
+      return { e = e, heading = math.floor(run.heading + 0.5), x = run.target:getX(), logged = LOG[#LOG] }
+    `);
+    expect(out).toEqual({
+      e: { kind: 'house', tiles: 85, heading: 90 },
+      heading: 90,
+      x: 130,
+      logged: '[JevPlays] explore: walking 30 tiles toward the nearest house not visited, 85 tiles to the east',
+    });
+  });
+
+  it('a house the player stood in, or the game marks all explored, is passed over', () => {
+    const out = runLua(`
+      ${WORLD}
+      HOUSES[1] = { id = 1, x = 180, y = 95, w = 10, h = 10 }
+      HOUSES[2] = { id = 2, x = 95, y = 250, w = 10, h = 10 }
+      HOUSES[3] = { id = 3, x = 95, y = 20, w = 10, h = 10, explored = true }   -- nearer, but explored
+      INSIDE = HOUSES[1]
+      State.build(PLAYER, {})                                    -- stood inside house 1
+      INSIDE = nil
+      FRESH()
+      return State.build(PLAYER, {}).explore
+    `);
+    expect(out).toEqual({ kind: 'house', tiles: 155, heading: 180 });
+  });
+
+  it('a house it gets no nearer to in 3 legs is skipped as unreachable; then the road (B)', () => {
+    const out = runLua(`
+      ${WORLD}
+      HOUSES[1] = { id = 1, x = 180, y = 95, w = 10, h = 10 }
+      for y = 60, 140 do ROADS['100,' .. y] = true end           -- a road north-south through the player
+      local kinds = {}
+      for i = 1, 3 do
+        FRESH()
+        local run = Skills.start('explore', PLAYER, i * 1000, i, { heading = 0, leg = 30 })
+        kinds[#kinds + 1] = run.aim and run.aim.kind or 'random'
+        local t = i * 1000
+        while run.status == 'running' and t < i * 1000 + 900 do    -- no path: the player never moves
+          FINISH_QUEUE(); t = t + 100; Skills.update(run, PLAYER, t)
+        end
+      end
+      FRESH()
+      local e = State.build(PLAYER, {}).explore
+      local gaveUp = false
+      for _, l in ipairs(LOG) do if l:find('gave up on a house', 1, true) then gaveUp = l end end
+      return { kinds = kinds, e = e, gaveUp = gaveUp }
+    `) as { kinds: string[]; e: { kind: string }; gaveUp: string };
+    expect(out.kinds).toEqual(['house', 'house', 'house']);
+    expect(out.gaveUp).toBe('[JevPlays] explore: gave up on a house 85 tiles away (no nearer in 3 legs)');
+    expect(out.e.kind).toBe('road');
+  });
+
+  it('B: no house: walks along the road and keeps its way, never turning back', () => {
+    const out = runLua(`
+      ${WORLD}
+      for x = 60, 140 do ROADS[x .. ',100'] = true end           -- a road east-west through the player
+      State.roadHeading = 90                                     -- the last road leg went east
+      FRESH()
+      local east = State.build(PLAYER, {}).explore
+      State.roadHeading = 270                                    -- went west
+      FRESH()
+      local west = State.build(PLAYER, {}).explore
+      State.roadHeading = nil
+      FRESH()
+      local run = Skills.start('explore', PLAYER, 0, 1, { heading = 0, leg = 30 })
+      return { east = east.heading, west = west.heading, kind = run.aim.kind, roadHeading = State.roadHeading,
+        logged = LOG[#LOG] }
+    `) as Record<string, unknown>;
+    expect(out.east).toBe(90);
+    expect(out.west).toBe(270);
+    expect(out.kind).toBe('road');
+    expect([90, 270]).toContain(Math.round(out.roadHeading as number));
+    expect(out.logged).toMatch(/^\[JevPlays\] explore: walking 30 tiles toward the road, \d+ tiles to the (east|west)$/);
+  });
+
+  it('C: no house and no road: the random heading the bridge sent, as before', () => {
+    const out = runLua(`
+      ${WORLD}
+      FRESH()
+      local e = State.build(PLAYER, {}).explore
+      local run = Skills.start('explore', PLAYER, 0, 1, { heading = 225, leg = 30 })
+      return { e = e, heading = run.heading, aim = run.aim == nil, logged = LOG[#LOG] }
+    `);
+    expect(out).toEqual({
+      e: { kind: 'random' },
+      heading: 225,
+      aim: true,
+      logged: '[JevPlays] explore: walking 30 tiles toward the south-west (heading 225, random)',
+    });
+  });
+});

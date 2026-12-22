@@ -59,6 +59,15 @@ export const StateSchema = z.object({
   scenario: z.object({ seq: z.number().int().positive(), lines: z.array(z.string()) }).nullish(),
   // TEST ONLY (M3): a scenario is running, so the autopilot stays out of its way.
   scenarioRunning: z.boolean().nullish(),
+  // tsk_49: where explore would head now: the nearest house not visited (A), a road ahead (B), or
+  // random (C, the bridge's heading). Older mods leave it out.
+  explore: z
+    .object({
+      kind: z.enum(['house', 'road', 'random']),
+      tiles: z.number().nonnegative().nullish(),
+      heading: z.number().nullish(),
+    })
+    .nullish(),
   skill: z.object({
     name: z.enum(['flee', 'fight', 'loot', 'eat', 'sneak', 'sleep', 'wait', 'explore', 'travel']),
     status: z.enum(['running', 'done', 'failed']),

@@ -415,8 +415,181 @@ local function readWorld(player)
     }
 end
 
+
+----------------------------------------------------------------------------------------------
+-- Where explore heads (tsk_49, Jack in cnv_164: "A->B->C").
+-- A: the nearest house the player has not been in, from the map's building list (IsoMetaGrid:
+--    getBuildingsIntersecting over BuildingDefs), which covers squares not loaded yet; within
+--    EXPLORE_HOUSE_TILES. A house counts as visited once the player stands inside it, or when the
+--    game marks it all explored (BuildingDef.isAllExplored); one explore could not get nearer to in
+--    EXPLORE_HOUSE_STUCK_LEGS legs is unreachable for this session.
+-- B: no house: a road square (a floor sprite whose name has "street") on the loaded squares within
+--    EXPLORE_ROAD_TILES, at least EXPLORE_ROAD_MIN tiles off, the one most in line with the way the
+--    last road leg went (never more than EXPLORE_ROAD_TURN_MAX degrees off it, so it does not turn back).
+-- C: neither: the bridge's random heading, as before (tsk_46).
+-- Scanned at most every EXPLORE_SCAN_EVERY_MS.
+
+State.EXPLORE_HOUSE_TILES = 300
+State.EXPLORE_HOUSE_STUCK_LEGS = 3
+State.EXPLORE_ROAD_TILES = 30
+State.EXPLORE_ROAD_MIN = 10
+State.EXPLORE_ROAD_TURN_MAX = 100
+local EXPLORE_SCAN_EVERY_MS = 10000
+
+State.visitedBuildings = State.visitedBuildings or {}
+State.unreachableBuildings = State.unreachableBuildings or {}
+State.roadHeading = nil
+local exploreScan = nil
+local houseProgress = nil
+
+local function bearing(fromX, fromY, toX, toY)
+    local deg = math.deg(math.atan2(toX - fromX, -(toY - fromY)))
+    return deg - math.floor(deg / 360) * 360
+end
+State.bearing = bearing
+
+local function angleDiff(a, b)
+    local d = a - b
+    d = math.abs(d - math.floor(d / 360) * 360)
+    return d > 180 and 360 - d or d
+end
+
+local function buildingKey(def)
+    local ok, id = pcall(function() return def:getID() end)
+    return ok and tostring(id) or nil
+end
+
+--- Remember the house the player stands in as visited (every state build: cheap).
+function State.noteBuilding(player)
+    local ok, def = pcall(function()
+        local b = player:getCurrentSquare():getBuilding()
+        return b and b:getDef() or nil
+    end)
+    if ok and def then
+        local key = buildingKey(def)
+        if key and not State.visitedBuildings[key] then
+            State.visitedBuildings[key] = true
+            exploreScan = nil
+        end
+    end
+end
+
+local function nearestHouse(player)
+    local px, py = player:getX(), player:getY()
+    local r = State.EXPLORE_HOUSE_TILES
+    local list = ArrayList.new()
+    getWorld():getMetaGrid():getBuildingsIntersecting(math.floor(px - r), math.floor(py - r), 2 * r, 2 * r, list)
+    local best = nil
+    for i = 0, list:size() - 1 do
+        local def = list:get(i)
+        local key = buildingKey(def)
+        local explored = false
+        pcall(function() explored = def:isAllExplored() end)
+        if key and not explored and not State.visitedBuildings[key] and not State.unreachableBuildings[key] then
+            local cx, cy = (def:getX() + def:getX2()) / 2, (def:getY() + def:getY2()) / 2
+            local dx, dy = cx - px, cy - py
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if dist <= r and (not best or dist < best.tiles) then
+                best = { kind = 'house', key = key, x = cx, y = cy, tiles = dist }
+            end
+        end
+    end
+    return best
+end
+
+local function isRoad(sq)
+    local ok, yes = pcall(function()
+        local floor = sq:getFloor()
+        local sprite = floor and floor:getSprite()
+        local name = sprite and sprite:getName()
+        return name ~= nil and string.find(name, 'street', 1, true) ~= nil
+    end)
+    return ok and yes == true
+end
+
+local function roadAhead(player)
+    local cell = getCell()
+    local px, py, pz = player:getX(), player:getY(), math.floor(player:getZ())
+    local r = State.EXPLORE_ROAD_TILES
+    local best, bestScore = nil, nil
+    for x = math.floor(px) - r, math.floor(px) + r, 2 do
+        for y = math.floor(py) - r, math.floor(py) + r, 2 do
+            local dx, dy = x + 0.5 - px, y + 0.5 - py
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if dist >= State.EXPLORE_ROAD_MIN and dist <= r then
+                local sq = cell:getGridSquare(x, y, pz)
+                if sq and isRoad(sq) then
+                    local deg = bearing(px, py, x + 0.5, y + 0.5)
+                    local off = State.roadHeading and angleDiff(deg, State.roadHeading) or 0
+                    if off <= State.EXPLORE_ROAD_TURN_MAX then
+                        -- most in line first, then farther (on along the road, not across it)
+                        local score = off - dist * 0.5
+                        if not bestScore or score < bestScore then
+                            best, bestScore = { kind = 'road', x = x + 0.5, y = y + 0.5, tiles = dist, heading = deg }, score
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function nowMsLocal()
+    local ok, ms = pcall(getTimestampMs)
+    if ok and ms then return ms end
+    return os.time() * 1000
+end
+
+--- Where explore would head now: { kind = 'house'|'road', x, y, tiles, key? } or nil (random, C).
+function State.exploreTarget(player)
+    local now = nowMsLocal()
+    if exploreScan and now - exploreScan.atMs < EXPLORE_SCAN_EVERY_MS then return exploreScan.target end
+    local ok, target = pcall(nearestHouse, player)
+    if not ok then target = nil end
+    if not target then
+        local okR, road = pcall(roadAhead, player)
+        target = okR and road or nil
+    end
+    exploreScan = { atMs = now, target = target }
+    return target
+end
+
+function State.forgetExploreTarget()
+    exploreScan = nil
+end
+
+--- After an explore leg toward a house ended: count legs that got no nearer (by 5 tiles); after
+--- EXPLORE_HOUSE_STUCK_LEGS the house is unreachable for this session. Returns true when it just became so.
+function State.noteHouseLeg(player, target, failed)
+    local dx, dy = target.x - player:getX(), target.y - player:getY()
+    local d = math.sqrt(dx * dx + dy * dy)
+    if not houseProgress or houseProgress.key ~= target.key then
+        houseProgress = { key = target.key, best = d, stuck = failed and 1 or 0 }
+    elseif d < houseProgress.best - 5 then
+        houseProgress.best, houseProgress.stuck = d, 0
+    else
+        houseProgress.stuck = houseProgress.stuck + 1
+    end
+    if houseProgress.stuck >= State.EXPLORE_HOUSE_STUCK_LEGS then
+        State.unreachableBuildings[target.key] = true
+        houseProgress = nil
+        exploreScan = nil
+        return true
+    end
+    return false
+end
+
+local function exploreReport(player)
+    local t = State.exploreTarget(player)
+    if not t then return { kind = 'random' } end
+    local deg = bearing(player:getX(), player:getY(), t.x, t.y)
+    return { kind = t.kind, tiles = math.floor(t.tiles + 0.5), heading = math.floor(deg + 0.5) }
+end
+
 -- seq and ts are filled in by the caller.
 function State.build(player, skill)
+    pcall(State.noteBuilding, player)
     return {
         player = section('player', function() return readPlayer(player) end, {}),
         threats = section('threats', function() return readThreats(player) end,
@@ -424,6 +597,8 @@ function State.build(player, skill)
         inventory = section('inventory', function() return readInventory(player) end,
             { food = 0, drinks = 0 }),
         world = section('world', function() return readWorld(player) end, {}),
+        -- tsk_49: where explore would head (house, road or random).
+        explore = section('explore', function() return exploreReport(player) end, { kind = 'random' }),
         skill = skill,
     }
 end

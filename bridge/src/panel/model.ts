@@ -29,6 +29,8 @@ export interface PanelDecision {
   reason: string;
   /** True when a command was written and it is a different skill from the one before. */
   switched: boolean;
+  /** tsk_49: where an explore that was written heads (house, road or random); null otherwise. */
+  explore: DecisionRecord['explore'] | null;
   latencyMs: number | null;
 }
 
@@ -78,6 +80,7 @@ export function toPanelDecision(r: DecisionRecord): PanelDecision {
     to: r.action?.skill ?? null,
     reason: r.decision?.reason ?? r.error ?? r.kind,
     switched: r.action != null && r.action.skill !== before,
+    explore: r.explore ?? null,
     latencyMs: r.latencyMs,
   };
 }

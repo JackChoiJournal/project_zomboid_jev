@@ -5,7 +5,8 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Autopilot, DEFAULT_SETTINGS, type DecisionRecord } from '../src/autopilot.js';
+import { Autopilot, DEFAULT_SETTINGS, formatDecisionLine, type DecisionRecord } from '../src/autopilot.js';
+import { toPanelDecision } from '../src/panel/model.js';
 import { clearChange } from '../src/change.js';
 import { loadAutopilotConfig } from '../src/config.js';
 import { decide, unusableSkills } from '../src/decide.js';
@@ -228,6 +229,34 @@ describe('Autopilot sends explore (tsk_46)', () => {
     clock += 1000;
     expect(await ap.onState(makeState(3, { skill: run('explore', 1), threats: zeds(2, 9) }))).toBe('asked');
     expect(await action()).toMatchObject({ skill: 'flee' });
+  });
+
+  it('tsk_49: logs where explore heads as state.json says (house A, road B, random C)', async () => {
+    const ap = await started();
+    const withAim = (seq: number, explore: unknown, skill = run('explore', 9, 'done')) =>
+      StateSchema.parse({ ...makeState(seq, { skill }), explore });
+    await ap.onState(withAim(2, { kind: 'house', tiles: 85, heading: 90 }, run('wait', 30)));
+    const house = await last();
+    clock += 25_000;
+    await ap.onState(withAim(3, { kind: 'road', tiles: 22, heading: 270 }));
+    const road = await last();
+    clock += 25_000;
+    await ap.onState(withAim(4, { kind: 'random' }));
+    const random = await last();
+    clock += 25_000;
+    await ap.onState(withAim(5, null)); // an older mod: no explore field
+    const older = await last();
+    expect([house.explore, road.explore, random.explore, older.explore]).toEqual([
+      { kind: 'house', tiles: 85 },
+      { kind: 'road', tiles: 22 },
+      { kind: 'random', tiles: null },
+      { kind: 'random', tiles: null },
+    ]);
+    expect(formatDecisionLine(house)).toMatch(/-> explore to the nearest house 85 tiles \(explore\)/);
+    expect(formatDecisionLine(road)).toMatch(/-> explore along the road \(/);
+    expect(formatDecisionLine(random)).toMatch(/-> explore heading \d+ \(random\) \(/);
+    expect(toPanelDecision(house).explore).toEqual({ kind: 'house', tiles: 85 });
+    expect(toPanelDecision(road).explore).toEqual({ kind: 'road', tiles: 22 });
   });
 
   it('keeps the heading across legs and turns after a failed leg', async () => {

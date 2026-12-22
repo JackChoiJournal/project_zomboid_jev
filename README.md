@@ -9,6 +9,7 @@
 - **殭屍有沒有發現角色、潛行（tsk_45，Jack 在 cnv_146 選「A+B」）**：state 說每隻殭屍有沒有發現角色（遊戲裡殭屍的目標是不是玩家）。沒有殭屍發現、最近的也在 5 格外時，`flee` 算用不上；搜刮會挑離殭屍遠的容器；新增第 5 個技能 `sneak`：蹲著繞過沒發現角色的殭屍，走到要搜的容器旁。被發現時馬上逃或打（第 4、6 節）。
 - **睡覺（tsk_48，Jack 在 cnv_155 選 A）**：第 6 個技能 `sleep`。疲勞到遊戲的「Tired」圖示（0.7）以上、20 格內沒有殭屍時，Jev 可以選它：走到 20 格內最近的床或沙發，用遊戲本身的睡覺躺下（沒有就睡地上），睡到遊戲叫醒為止；殭屍進到 10 格內或發現角色時叫醒，改逃或打。睡覺時遊戲會自己快轉時間（第 4、6 節）。
 - **探索（tsk_46，Jack 在 cnv_132 msg_24 提的）**：附近什麼都用不上、20 格內也沒殭屍時，不再站著 `wait`，改下 `explore`：往一個隨機方向一段一段（每段 30 格）一直走，走到有容器、水源或殭屍時 Jev 照常選技能（第 6 節）。
+- **探索往房子、馬路走（tsk_49，Jack 在 cnv_164 選「A->B->C」）**：探索不再純隨機。A：先往最近、還沒進去過的房子走（遊戲地圖的房子清單，畫面外的也知道，300 格內）；B：沒有就沿著附近的馬路走，方向保持不回頭；C：都沒有才照舊隨機方向。面板和決策紀錄寫出這次是哪一種（第 4、6 節）。
 
 | 目錄 | 內容 |
 | --- | --- |
@@ -118,6 +119,14 @@ npm run cmd -- flee     # 或 fight、loot、eat、sneak、sleep、wait、explor
 | `wait` | 什麼都不做 | 收到新指令 |
 | `explore`（tsk_46） | 不是 Jev 的選項，由 bridge 在「全部用不上、20 格內沒殭屍」時代替 `wait` 送出（第 6 節）。用遊戲尋路往 `heading=`（羅盤角度，0 北、90 東）走一段 `leg=` 格（預設 30，限 8–60；手動下沒帶 `heading` 就隨機）。終點不能站（水、牆、還沒載入）就稍微轉向（±20、40、60、90 度），都不行再縮短成 2/3、2/5。走 4 秒沒有更接近就換一條路，一段最多試 4 次。用走的，不跑 | 走到這段終點（`done: walked N tiles toward the east`）、試了 4 次都到不了或一開始就沒有能走的格子（`failed`）、超過 60 秒（`failed`） |
 
+**探索往哪走（tsk_49，Jack 在 cnv_164 選「A->B->C」）**：`explore` 開始時 mod 自己決定方向，依序退（`State.exploreTarget`，最多每 10 秒重找一次）：
+
+- **A：最近、還沒進去過的房子。** 用遊戲地圖的房子清單：`getWorld():getMetaGrid():getBuildingsIntersecting(x, y, w, h, list)`，回傳 `BuildingDef`（`getX/getY/getX2/getY2`、`getID`、`isAllExplored`），涵蓋還沒載入的範圍。找玩家周圍 300 格（`State.EXPLORE_HOUSE_TILES`，正方形 600×600 格內、圓心距離 300 以內）。角色站進一棟房子就記成去過（`player:getCurrentSquare():getBuilding():getDef()`），遊戲標成全部探索過的（`isAllExplored`）也跳過。往房子中心走一段（最多到房子那麼遠）；走到附近、容器出現時照常交給 `loot`。連續 3 段（`State.EXPLORE_HOUSE_STUCK_LEGS`）沒有比之前近 5 格以上（或那段 `failed`），那棟房子這次遊戲就記成走不到、跳過（`gave up on a house N tiles away`）。
+- **B：沿著馬路。** 沒有可去的房子時，找已載入的 30 格內（`State.EXPLORE_ROAD_TILES`）、至少 10 格外的馬路格（地板 sprite 名字有 `street` 的，例如 `blends_street_01_*`），選跟上一段馬路方向最一致的（差超過 100 度的不選，所以不會掉頭），同樣一致時選遠的。
+- **C：隨機。** 都沒有時照 tsk_46，用 bridge 送的 `heading=`。
+
+console 會寫 `explore: walking 30 tiles toward the nearest house not visited, 85 tiles to the east`、`... toward the road, 22 tiles to the west` 或 `... toward the south-west (heading 225, random)`。
+
 打斷規則：
 - 新指令的技能跟目前不同，就清空動作佇列，改做新的。`flee` 因此隨時可以打斷其他技能。
 - 跟目前相同、而且還在跑，就繼續跑，不重來。前一個已經 `done` 或 `failed`，就重新開始。
@@ -178,6 +187,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
    ```
    飢餓、口渴的字跟遊戲圖示的門檻一樣（B42 `MoodleStat`）：飢餓超過 0.15 peckish、0.25 hungry、0.45 very hungry、0.7 starving；口渴超過 0.12 slightly thirsty、0.25 thirsty、0.7 parched、0.84 dying of thirst。超過 0.25 又身上沒有吃的／喝的，會多一行 `Hungry and carrying no food; thirsty and carrying no drink.`；口渴超過 0.12 又沒有飲料，再說 20 格內（餓或渴超過 0.25 時 60 格內）最近的乾淨水源在幾格外（或沒有）。沒搜過的容器也一樣，餓或渴時說的是 100 格內。state.json 的 `containerSearchTiles`、`waterSearchTiles` 是這次找了多遠（平常 40、20；餓或渴時 100、60），100 格和 60 格的範圍最多每 10 秒掃一次。
    **殭屍有沒有發現角色（tsk_45）**：state.json 的 `threats` 多兩個欄位：`noticedCount`（20 格內目標是玩家、也就是已經發現角色在追的殭屍數）和 `nearest[i].noticed`（那隻有沒有發現）。判斷用遊戲自己的：`IsoZombie.getTarget()` 是不是玩家（殭屍看到人時設的；只是往聲音走的殭屍沒有目標）。描述會分開寫，例如 `Zombies: 3 zombies within 20 tiles, none has noticed the survivor. Nearest: 9.0 tiles north, ...`，或 `Zombies: 2 zombies within 20 tiles. 1 has noticed the survivor and is coming: 4.0 tiles south. 1 has not noticed it: 9.0 tiles north.`。舊版 mod 沒有這兩個欄位時照舊寫。
+   **探索往哪走（tsk_49）**：state.json 多一個 `explore`：`{ "kind": "house", "tiles": 85, "heading": 90 }`（A：最近的房子幾格、往哪個羅盤角度）、`{ "kind": "road", ... }`（B）或 `{ "kind": "random" }`（C）。bridge 送 `explore` 時把它記進決策紀錄的 `explore`（`kind`、`tiles`），終端機寫 `-> explore to the nearest house 85 tiles`、`-> explore along the road` 或 `-> explore heading 225 (random)`，面板寫「探索 → 最近的房子 85 格」「探索 → 沿馬路」「探索 → 隨機」。舊版 mod 沒有這個欄位時當作隨機。
    M5 起最後可能多兩行 bridge 才知道的事，最近一個殭屍超過 12 格時 Zombies 那行也會加一句 `All of them are far away (more than 12 tiles).`：
    ```
    Just failed at once, so it will not be run for now: eat (28 s), loot (4 s).
