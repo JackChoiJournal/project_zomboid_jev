@@ -63,13 +63,16 @@ function main() {
       `[bridge] M5: a skill that fails at once cools ${st.cooldownMs / 1000} s; while a skill runs Jev is asked on a clear change or every ${st.reaskMs / 1000} s (${st.waitReaskMs / 1000} s in wait)`,
     );
     console.log(
+      `[bridge] tsk_45: flee is unusable while no zombie has noticed the survivor and none is within ${st.unnoticedSafeTiles} tiles; sneak is the fifth skill`,
+    );
+    console.log(
       `[bridge] tsk_46: nothing usable and no zombie within 20 -> explore, ${st.explore.legTiles} tiles a leg; new heading after ${st.explore.headingTiles} tiles, ${st.explore.headingMs / 1000} s or a failed leg`,
     );
     console.log('[bridge] only print state, no Jev: npm run watch');
   } else {
     console.log('[bridge] WATCH mode: printing state only, Jev is not asked.');
   }
-  console.log('[bridge] send a skill by hand from another terminal: npm run cmd -- <flee|fight|loot|eat|wait|explore>');
+  console.log('[bridge] send a skill by hand from another terminal: npm run cmd -- <flee|fight|loot|eat|sneak|wait|explore>');
 
   // Half-written files are expected about once in a while; only report repeated problems.
   let skipsInARow = 0;
