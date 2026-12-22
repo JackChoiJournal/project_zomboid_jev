@@ -108,7 +108,7 @@ npm run cmd -- flee     # 或 fight、loot、eat、wait
 | --- | --- | --- |
 | `flee` | 開跑，往殭屍的反方向找 10–15 格外可以站的格子，用遊戲尋路走過去 | 抵達（`done`）、20 格內沒有殭屍（`done`）、超過 15 秒（`failed`） |
 | `fight` | 照 `Skills.WEAPON_ORDER`（預設 `{'melee'}`，在 `Skills.lua` 開頭）依序試。**槍先關掉**（Jack 在 tsk_19 選的）：用鍵盤滑鼠時，遊戲每一格都照真的游標算槍口，mod 改不了，要用槍就得搶游標。槍的程式還在，把 `'firearm'` 加回清單就會打開：有子彈（或能換彈）的槍就裝備、瞄準 6 格內最近的殭屍開槍。近戰武器：殭屍在武器打不到的地方就用遊戲尋路走過去，打得到才揮擊。倒地或爬行的殭屍用近戰武器打，沒有就踩。站著的殭屍又沒有能用的武器時 `failed: no usable weapon (...)`。範圍是 `Skills.FIGHT_RANGE`（預設 6，在 `Skills.lua` 開頭） | 6 格內沒有殭屍（`done`）、超過 20 秒（`failed`） |
-| `loot` | 走到 8 格內最近、還沒搜過的容器，把食物、飲料、近戰武器拿進背包 | 搜完一個容器（`done`，記進已搜清單）、走不到（`failed`）、超過 30 秒（`failed`） |
+| `loot` | 走到最近、還沒搜過的容器，把食物、飲料、近戰武器拿進背包。先找 8 格內；8 格內沒有就找 40 格內最近的（走路用遊戲尋路，走不到的容器這次遊戲不再算、不再去） | 搜完一個容器（`done`，記進已搜清單）、走不到（`failed`）、逾時（`failed`）：8 格內是 30 秒；更遠是 15 秒＋每格 1.5 秒（直線距離），至少 30、最多 90 秒，例如 25 格 52 秒、40 格 75 秒 |
 | `eat` | 口渴比飢餓高就喝，否則吃背包裡最能降低飢餓的食物 | 吃喝動作做完（`done`）、背包沒有可吃喝的東西或動作沒開始（`failed`）、超過 60 秒（`failed`） |
 | `wait` | 什麼都不做 | 收到新指令 |
 
@@ -134,7 +134,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 | --- | --- | --- | --- |
 | `flee` | 讓 1–3 隻殭屍走到 10 格內 | `npm run cmd -- flee` | 角色往殭屍的反方向跑開；15 秒內出現 `[skill] flee: running -> done`（或逾時 `failed`）。|
 | `fight` | 手上或背包裡有近戰武器，殭屍在 6 格內（用 testkit 拿武器，見下一節） | `npm run cmd -- fight` | 殭屍打不到時角色先走過去，打得到才揮擊；倒地的用近戰武器打，沒有就踩。槍不會用（見上表）。殭屍倒地或離開 6 格後 `done`，最多 20 秒。|
-| `loot` | 站在有櫃子、冰箱的屋子裡，`containers` 大於 0 | `npm run cmd -- loot` | 角色走到最近的容器，把食物、飲料、武器拿進背包，`food`／`drink` 數字增加；`done` 後 `containers` 少 1。再下一次會去下一個容器。|
+| `loot` | 站在有櫃子、冰箱的屋子裡，`containers` 大於 0 | `npm run cmd -- loot` | 角色走到最近的容器，把食物、飲料、武器拿進背包，`food`／`drink` 數字增加；`done` 後 `containers` 少 1。再下一次會去下一個容器。8 格內都搜完時，`containers` 是 40 格內的數目，描述會說最近的在幾格外，角色會走過去（console 有 `loot: nothing within 8 tiles; walking to a container ...`）。|
 | `eat` | 背包裡有現在能吃的食物（不是壞掉、冷凍、生的危險食物、要開罐器的罐頭；`food` 只算這些）或水瓶 | `npm run cmd -- eat` | 角色開始吃或喝，`hun` 或 `thi` 下降；動作做完後 `done`。背包空的時候立刻 `failed`。|
 | `wait` | 任何技能跑到一半 | `npm run cmd -- wait` | 原本的動作停下，`[skill] ... -> wait/running`。|
 
@@ -167,7 +167,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
    Weapon: Baseball Bat in hand, condition 15% (almost broken).
    Hunger low (10%), thirst low (10%), tiredness 20%, panic 80%.
    Carrying 1 food item and 1 drink.
-   Outdoors, 14:00. 3 unsearched containers nearby.
+   Outdoors, 14:00. 3 unsearched containers nearby, the nearest 4 tiles away.
    Current skill: fight, running for 6 s.
    ```
    M5 起最後可能多兩行 bridge 才知道的事，最近一個殭屍超過 12 格時 Zombies 那行也會加一句 `All of them are far away (more than 12 tiles).`：
@@ -182,7 +182,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 4. 決定要不要下新指令（`src/decide.ts`）：
    - 目前技能 `done` 或 `failed` → 採用 Jev 的選擇（同一個技能也會重下一次）；
    - **冷卻（M5）**：一開始就 `failed` 的技能（2 秒內，例如太飽吃不下、附近沒有容器、沒有武器）冷卻 `SKILL_COOLDOWN_SEC`（30）秒。Jev 選到冷卻中的技能 → 改下 Jev 機率最高、沒在冷卻、機率 ≥ `FALLBACK_MIN_PROBABILITY`（0.2）的技能；一個都沒有就下 `wait`。正在跑的技能不會為了 `wait` 被停掉；
-   - **用不上的技能（M5）**：Jev 選的技能現在沒東西可做（20 格內沒殭屍卻選 `flee`／`fight`、附近沒容器卻選 `loot`、身上沒吃沒喝卻選 `eat`）→ 跟冷卻一樣改下替代技能或 `wait`，原因記 `unusable`；
+   - **用不上的技能（M5）**：Jev 選的技能現在沒東西可做（20 格內沒殭屍卻選 `flee`／`fight`、40 格內沒有還沒搜過、走得到的容器卻選 `loot`、身上沒吃沒喝卻選 `eat`）→ 跟冷卻一樣改下替代技能或 `wait`，原因記 `unusable`；
    - 目前是 `wait`（mod 一開始就是 `wait`，它不會自己結束）→ 當作閒著，採用 Jev 的選擇；
    - Jev 選 `flee` → 一律立刻執行；
    - 目前技能還在跑 → 只有 Jev 選了**不同**的技能、而且 confidence ≥ `SWITCH_CONFIDENCE`（預設 0.6）才換；

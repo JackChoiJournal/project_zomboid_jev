@@ -34,7 +34,7 @@ export const SKILL_QUESTION =
 export const SKILL_CRITERIA = {
   flee: 'Run away from the zombies to a free spot 10-15 tiles away; ends when there, when no zombie is within 20 tiles, or after 15 s.',
   fight: 'Attack the nearest zombie with the melee weapon in hand or the best one in the bag, one zombie at a time; ends when no zombie is within 6 tiles, or after 20 s.',
-  loot: 'Walk to the nearest unsearched container within 8 tiles and take its food, drinks and melee weapons.',
+  loot: 'Walk to the nearest unsearched container (within 8 tiles, or up to 40 tiles away when none is nearer) and take its food, drinks and melee weapons.',
   eat: 'Eat or drink something from the inventory, whichever of hunger and thirst is higher.',
 } as const satisfies Record<JevSkill, string>;
 

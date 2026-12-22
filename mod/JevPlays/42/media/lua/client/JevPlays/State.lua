@@ -9,9 +9,20 @@ local State = {}
 local THREAT_RADIUS = 20
 local NEAREST_COUNT = 5
 local CONTAINER_RADIUS = 8
+-- With no container within CONTAINER_RADIUS, loot walks to the nearest one within this many
+-- tiles (plan: "the nearest unsearched container"; tsk_43: outdoors nothing was within 8, so the
+-- character stood all day). That wider scan is 81x81 squares, so state.json counts it at most
+-- every CONTAINER_FAR_EVERY_MS.
+local CONTAINER_FAR_RADIUS = 40
+local CONTAINER_FAR_EVERY_MS = 5000
+State.CONTAINER_RADIUS = CONTAINER_RADIUS
+State.CONTAINER_FAR_RADIUS = CONTAINER_FAR_RADIUS
 
 -- Containers the loot skill has finished, keyed by "x,y,z,index". Filled from M2 on.
 State.lootedContainers = State.lootedContainers or {}
+-- Containers loot could not reach this session (Skills.unreachable is this same table): not
+-- counted and not walked at again.
+State.unreachableContainers = State.unreachableContainers or {}
 
 -- Last error per section, so the log is not spammed every second.
 local lastErrors = {}
@@ -227,7 +238,7 @@ function State.findContainers(player, radius)
                     for c = 0, cc - 1 do
                         local container = obj:getContainerByIndex(c)
                         local key = State.containerKey(x, y, pz, i, c)
-                        if container and not State.lootedContainers[key]
+                        if container and not State.lootedContainers[key] and not State.unreachableContainers[key]
                             and (not container:isExplored() or container:getItems():size() > 0) then
                             local dx, dy = x + 0.5 - player:getX(), y + 0.5 - player:getY()
                             found[#found + 1] = {
@@ -244,16 +255,52 @@ function State.findContainers(player, radius)
     return found
 end
 
+--- The containers loot picks from: those within CONTAINER_RADIUS, or when there are none, those
+-- within CONTAINER_FAR_RADIUS. Nearest first, entries as in findContainers.
+function State.findLootTargets(player)
+    local near = State.findContainers(player, CONTAINER_RADIUS)
+    if #near > 0 then return near end
+    return State.findContainers(player, CONTAINER_FAR_RADIUS)
+end
+
+-- The last wide count, reused for CONTAINER_FAR_EVERY_MS: { atMs, count, nearest }.
+local farCount = nil
+
+local function nowMs()
+    local ok, ms = pcall(getTimestampMs)
+    if ok and ms then return ms end
+    return os.time() * 1000
+end
+
+--- { count, nearest }: unsearched containers loot could go to, and how far the nearest is (nil
+-- when there is none).
 local function countContainers(player)
-    return #State.findContainers(player)
+    local near = State.findContainers(player, CONTAINER_RADIUS)
+    if #near > 0 then
+        farCount = nil
+        return { count = #near, nearest = near[1].dist }
+    end
+    local now = nowMs()
+    if not farCount or now - farCount.atMs >= CONTAINER_FAR_EVERY_MS then
+        local far = State.findContainers(player, CONTAINER_FAR_RADIUS)
+        farCount = { atMs = now, count = #far, nearest = far[1] and far[1].dist or nil }
+    end
+    return { count = farCount.count, nearest = farCount.nearest }
+end
+
+--- Forget the cached wide count (after loot finished or gave up on a container).
+function State.forgetContainerCount()
+    farCount = nil
 end
 
 local function readWorld(player)
     local gt = getGameTime()
+    local containers = section('containers', function() return countContainers(player) end, { count = 0 })
     return {
         hour = gt:getHour(),
         isNight = gt:isNight(),
-        unlootedContainersNearby = section('containers', function() return countContainers(player) end, 0),
+        unlootedContainersNearby = containers.count,
+        nearestContainerTiles = containers.nearest and math.floor(containers.nearest * 10 + 0.5) / 10 or nil,
     }
 end
 

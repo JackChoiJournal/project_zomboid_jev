@@ -37,7 +37,10 @@ export const StateSchema = z.object({
   world: z.object({
     hour: z.number().int().min(0).max(23),
     isNight: z.boolean(),
+    // Unsearched containers loot could go to: those within 8 tiles, or when there are none, those
+    // within 40 (tsk_43). nearestContainerTiles is how far the nearest is; absent when there is none.
     unlootedContainersNearby: z.number().int().nonnegative(),
+    nearestContainerTiles: z.number().nonnegative().nullish(),
   }),
   // TEST ONLY: the result of the last `npm run cmd -- testkit` since the game loaded.
   testkit: z.object({ seq: z.number().int().positive(), result: z.string() }).nullish(),

@@ -94,10 +94,20 @@ export function describeState(s: GameState, ctx: DescribeContext = {}): string {
     describeWeapon(s),
     `Hunger ${level(p.hunger)} (${pct(p.hunger)}), thirst ${level(p.thirst)} (${pct(p.thirst)}), tiredness ${pct(p.fatigue)}, panic ${pct(p.panic)}.`,
     `Carrying ${plural(s.inventory.food, 'food item')} and ${plural(s.inventory.drinks, 'drink')}.`,
-    `${p.indoors ? 'Indoors' : 'Outdoors'}, ${String(s.world.hour).padStart(2, '0')}:00${s.world.isNight ? ', night' : ''}. ${plural(s.world.unlootedContainersNearby, 'unsearched container')} nearby.`,
+    `${p.indoors ? 'Indoors' : 'Outdoors'}, ${String(s.world.hour).padStart(2, '0')}:00${s.world.isNight ? ', night' : ''}. ${describeContainers(s)}`,
     skill,
     ...describeHistory(s, ctx),
   ].join('\n');
+}
+
+/** Where loot could go: within 8 tiles, or when none is, within 40 (tsk_43). */
+export function describeContainers(s: GameState): string {
+  const n = s.world.unlootedContainersNearby;
+  const d = s.world.nearestContainerTiles;
+  if (d == null) return n === 0 ? 'No unsearched container within 40 tiles.' : `${plural(n, 'unsearched container')} nearby.`;
+  const tiles = `${Math.round(d)} ${Math.round(d) === 1 ? 'tile' : 'tiles'}`;
+  if (d > 8) return `No unsearched container within 8 tiles; ${plural(n, 'unsearched container')} within 40 tiles, the nearest ${tiles} away.`;
+  return `${plural(n, 'unsearched container')} nearby, the nearest ${tiles} away.`;
 }
 
 /** The numbers decisions.jsonl keeps next to the text, so the log can be filtered without parsing it. */
@@ -116,6 +126,7 @@ export function stateSummary(s: GameState) {
     food: s.inventory.food,
     drinks: s.inventory.drinks,
     containers: s.world.unlootedContainersNearby,
+    nearestContainer: s.world.nearestContainerTiles ?? null,
     skill: `${s.skill.name}/${s.skill.status}`,
   };
 }

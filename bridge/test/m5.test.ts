@@ -9,7 +9,7 @@ import { Autopilot, DEFAULT_SETTINGS, type DecisionRecord } from '../src/autopil
 import { clearChange } from '../src/change.js';
 import { decide, unusableSkills } from '../src/decide.js';
 import { loadAutopilotConfig } from '../src/config.js';
-import { describeState, describeThreats } from '../src/describe.js';
+import { describeContainers, describeState, describeThreats } from '../src/describe.js';
 import { JEV_SKILLS, type JevAnswer, type JevSkill } from '../src/jev.js';
 import { StateSchema, type GameState } from '../src/state.js';
 import { sampleState } from './fixtures.js';
@@ -93,6 +93,22 @@ describe('unusable skills', () => {
     });
     // with a zombie near, flee goes as chosen
     expect(decide({ current: run('wait', 10), answer: a, threshold: 0.6, unusable: new Set() })).toEqual({ act: true, skill: 'flee', reason: 'idle' });
+  });
+});
+
+describe('containers up to 40 tiles off (tsk_43)', () => {
+  const at = (n: number, d: number | null) => {
+    const s = makeState(1);
+    return StateSchema.parse({ ...s, world: { ...s.world, unlootedContainersNearby: n, nearestContainerTiles: d } });
+  };
+
+  it('a container 25 tiles off keeps loot usable, and the description says how far', () => {
+    expect(unusableSkills(at(2, 25.4)).has('loot')).toBe(false);
+    expect(describeContainers(at(2, 25.4))).toBe('No unsearched container within 8 tiles; 2 unsearched containers within 40 tiles, the nearest 25 tiles away.');
+    expect(describeContainers(at(3, 2.6))).toBe('3 unsearched containers nearby, the nearest 3 tiles away.');
+    expect(describeContainers(at(0, null))).toBe('No unsearched container within 40 tiles.');
+    expect(unusableSkills(at(0, null)).has('loot')).toBe(true);
+    expect(describeState(at(2, 25.4))).toContain('Outdoors, 21:00, night. No unsearched container within 8 tiles;');
   });
 });
 

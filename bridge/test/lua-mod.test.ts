@@ -3675,3 +3675,90 @@ describe('M3: state for Jev and the horde kit (tsk_34)', () => {
     expect(out.banner).toBe(true);
   });
 });
+
+describe('loot looks farther when no container is within 8 tiles (tsk_43)', () => {
+  // A world with containers at CONTAINERS["x,y"] (each { explored, items }), a free square beside each.
+  const WORLD = String.raw`
+    CONTAINERS = {}
+    function getCell()
+      return {
+        getZombieList = function() return LIST(ZOMBIES) end,
+        getGridSquare = function(_, x, y)
+          local s = SQUARE(x, y)
+          local c = CONTAINERS[x .. ',' .. y]
+          function s:DistToProper(o) local dx, dy = self.x - o.x, self.y - o.y; return math.sqrt(dx * dx + dy * dy) end
+          function s:getObjects()
+            if not c then return LIST({}) end
+            local box = {
+              isExplored = function() return c.explored == true end,
+              getItems = function() return LIST(c.items or {}) end,
+            }
+            return LIST({ { getContainerCount = function() return 1 end, getContainerByIndex = function() return box end } })
+          end
+          return s
+        end,
+      }
+    end
+    function PLAYER:getCurrentSquare() return SQUARE(math.floor(self.x), math.floor(self.y)) end
+    AdjacentFreeTileFinder = { Find = function(sq) return SQUARE(sq.x - 1, sq.y) end }
+    getGameTime = function() return { getHour = function() return 6 end, isNight = function() return true end } end
+    local State = require('JevPlays/State')
+    local Skills = require('JevPlays/Skills')
+  `;
+
+  it('state.json counts containers up to 40 tiles off when none is within 8, with the nearest distance', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['125,100'] = {}    -- 25 tiles east (square centres)
+      CONTAINERS['100,135'] = {}    -- 35 tiles south
+      CONTAINERS['150,100'] = {}    -- 50 tiles: past 40
+      local far = State.build(PLAYER, {}).world
+      CONTAINERS['104,100'] = {}    -- 4 tiles
+      local near = State.build(PLAYER, {}).world
+      return { far = far, near = near }
+    `) as { far: Record<string, unknown>; near: Record<string, unknown> };
+    expect(out.far).toMatchObject({ unlootedContainersNearby: 2, nearestContainerTiles: 25 });
+    expect(out.near).toMatchObject({ unlootedContainersNearby: 1, nearestContainerTiles: 4 });
+  });
+
+  it('loot walks to the nearest far container, with a timeout grown to the distance', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['125,100'] = {}
+      CONTAINERS['100,135'] = {}
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      local walkTo = run.walk and run.walk.target
+      return { status = run.status, x = walkTo and walkTo.x, y = walkTo and walkTo.y, timeoutMs = run.timeoutMs,
+        t5 = Skills.lootTimeoutMs(5), t40 = Skills.lootTimeoutMs(40), t80 = Skills.lootTimeoutMs(80),
+        logged = LOG[#LOG] }
+    `) as Record<string, unknown>;
+    expect(out).toMatchObject({ status: 'running', x: 124, y: 100, timeoutMs: 15000 + 25 * 1500 });
+    expect(out).toMatchObject({ t5: 30000, t40: 75000, t80: 90000 });
+    expect(out.logged).toBe('[JevPlays] loot: nothing within 8 tiles; walking to a container 25.0 tiles away (timeout 52 s)');
+  });
+
+  it('the grown timeout ends a long loot walk, not the 30 s one', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['125,100'] = {}
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 31000)
+      local at31 = run.status
+      Skills.update(run, PLAYER, 53000)
+      return { at31 = at31, at53 = run.status, reason = run.reason }
+    `);
+    expect(out).toEqual({ at31: 'running', at53: 'failed', reason: 'timeout after 52 s' });
+  });
+
+  it('a container loot could not reach is not counted again, and with none left loot fails at once', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['125,100'] = {}
+      AdjacentFreeTileFinder = { Find = function() return nil end }
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      local w = State.build(PLAYER, {}).world
+      return { status = run.status, reason = run.reason, count = w.unlootedContainersNearby, same = Skills.unreachable == State.unreachableContainers }
+    `);
+    expect(out).toEqual({ status: 'failed', reason: 'no reachable container within 40 tiles', count: 0, same: true });
+  });
+});

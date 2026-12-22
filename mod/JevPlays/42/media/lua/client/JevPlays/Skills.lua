@@ -81,9 +81,16 @@ local FIGHT_SHOVES_EACH = 2
 local FIGHT_SHOVE_GAP_MS = 1500
 local FIGHT_SHOVE_RESET = 1.5
 local LOOT_MAX_CANDIDATES = 5
+-- loot's timeout: TIMEOUT_MS.loot for a container near by; for one farther off, LOOT_TIMEOUT_BASE_MS
+-- plus LOOT_TIMEOUT_PER_TILE_MS per tile of straight-line distance, at most LOOT_TIMEOUT_MAX_MS
+-- (40 tiles -> 75 s).
+local LOOT_TIMEOUT_BASE_MS = 15000
+local LOOT_TIMEOUT_PER_TILE_MS = 1500
+local LOOT_TIMEOUT_MAX_MS = 90000
 
--- Containers loot could not reach this session, so it does not walk at them again.
-Skills.unreachable = {}
+-- Containers loot could not reach this session, so it does not walk at them again (State does
+-- not count them either).
+Skills.unreachable = State.unreachableContainers
 
 local function log(msg)
     print('[JevPlays] ' .. msg)
@@ -1587,7 +1594,7 @@ end
 
 ----------------------------------------------------------------------------------------------
 -- loot: walk to the nearest container not looted yet, take food, drinks and weapons.
--- Ends: one container searched, or 30 s. Searched containers go into State.lootedContainers.
+-- Ends: one container searched, or the timeout (30 s; more for a container far off). Searched containers go into State.lootedContainers.
 
 local loot = {}
 
@@ -1597,8 +1604,13 @@ local function isWanted(item)
     return ok and yes
 end
 
+function Skills.lootTimeoutMs(dist)
+    local ms = LOOT_TIMEOUT_BASE_MS + math.ceil(dist or 0) * LOOT_TIMEOUT_PER_TILE_MS
+    return math.max(Skills.TIMEOUT_MS.loot, math.min(LOOT_TIMEOUT_MAX_MS, ms))
+end
+
 function loot.start(run, player)
-    local candidates = State.findContainers(player)
+    local candidates = State.findLootTargets(player)
     local tried = 0
     for i = 1, #candidates do
         local c = candidates[i]
@@ -1612,14 +1624,20 @@ function loot.start(run, player)
             local adjacent = AdjacentFreeTileFinder.Find(c.square, player)
             if adjacent then
                 run.target = c
+                run.timeoutMs = Skills.lootTimeoutMs(c.dist)
                 run.walk = ISWalkToTimedAction:new(player, adjacent)
                 ISTimedActionQueue.add(run.walk)
+                if c.dist > State.CONTAINER_RADIUS then
+                    log(string.format('loot: nothing within %d tiles; walking to a container %.1f tiles away (timeout %d s)',
+                        State.CONTAINER_RADIUS, c.dist, math.floor(run.timeoutMs / 1000)))
+                end
                 return nil
             end
             Skills.unreachable[c.key] = true
+            State.forgetContainerCount()
         end
     end
-    return 'failed', 'no reachable container within 8 tiles'
+    return 'failed', 'no reachable container within ' .. State.CONTAINER_FAR_RADIUS .. ' tiles'
 end
 
 local function takeItems(run, player)
@@ -1653,11 +1671,13 @@ function loot.update(run, player)
         if queued(run.walk) then return nil end
         if c.square:DistToProper(player:getCurrentSquare()) >= 2 then
             Skills.unreachable[c.key] = true
+            State.forgetContainerCount()
             return 'failed', 'could not reach the container'
         end
         run.phase = 'taking'
         if takeItems(run, player) == 0 then
             State.lootedContainers[c.key] = true
+            State.forgetContainerCount()
             return 'done', 'nothing useful in the container'
         end
         return nil
@@ -1666,6 +1686,7 @@ function loot.update(run, player)
         if queued(action) then return nil end
     end
     State.lootedContainers[c.key] = true
+    State.forgetContainerCount()
     return 'done', 'took ' .. #run.transfers .. ' item(s)'
 end
 
@@ -1777,7 +1798,7 @@ end
 function Skills.update(run, player, now)
     settleCamera(player, now)
     if run.status ~= 'running' then return end
-    local limit = Skills.TIMEOUT_MS[run.name]
+    local limit = run.timeoutMs or Skills.TIMEOUT_MS[run.name]
     if limit and now - run.startMs > limit then
         finish(run, player, now, 'failed', 'timeout after ' .. math.floor(limit / 1000) .. ' s')
         return

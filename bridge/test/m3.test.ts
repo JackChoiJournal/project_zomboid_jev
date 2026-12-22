@@ -448,7 +448,7 @@ describe('formatDecisionLine', () => {
       kind: 'error',
       state: {
         seq: 9, health: 0.5, bitten: false, hunger: 0, thirst: 0, zombies: 0, nearest: null, weapon: null,
-        weaponCondition: null, meleeWeapons: 0, food: 0, drinks: 0, containers: 0, skill: 'loot/running',
+        weaponCondition: null, meleeWeapons: 0, food: 0, drinks: 0, containers: 0, nearestContainer: null, skill: 'loot/running',
       },
       description: '',
       jev: null,
