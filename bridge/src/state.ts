@@ -60,7 +60,7 @@ export const StateSchema = z.object({
   // TEST ONLY (M3): a scenario is running, so the autopilot stays out of its way.
   scenarioRunning: z.boolean().nullish(),
   skill: z.object({
-    name: z.enum(['flee', 'fight', 'loot', 'eat', 'sneak', 'wait', 'explore', 'travel']),
+    name: z.enum(['flee', 'fight', 'loot', 'eat', 'sneak', 'sleep', 'wait', 'explore', 'travel']),
     status: z.enum(['running', 'done', 'failed']),
     elapsedSec: z.number().nonnegative(),
   }),

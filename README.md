@@ -7,6 +7,7 @@
 - **M4：觀戰面板**：`npm start` 同時開一個本機網頁 `http://localhost:5173`，即時顯示技能、Jev 的機率、狀態和最近的決策，可以當 OBS 的瀏覽器來源疊在遊戲上（第 8 節）。
 - **M5：調校**：剛立刻失敗的技能冷卻 30 秒（不再 eat／loot 來回互換，沒得選就 `wait`）；技能在跑時只有 state 明顯變了才問 Jev，不然 5 秒一次（殭屍逼近照樣立刻逃）；描述多說哪些技能在冷卻、連續逃了幾次、殭屍是不是都很遠（第 6 節）。
 - **殭屍有沒有發現角色、潛行（tsk_45，Jack 在 cnv_146 選「A+B」）**：state 說每隻殭屍有沒有發現角色（遊戲裡殭屍的目標是不是玩家）。沒有殭屍發現、最近的也在 5 格外時，`flee` 算用不上；搜刮會挑離殭屍遠的容器；新增第 5 個技能 `sneak`：蹲著繞過沒發現角色的殭屍，走到要搜的容器旁。被發現時馬上逃或打（第 4、6 節）。
+- **睡覺（tsk_48，Jack 在 cnv_155 選 A）**：第 6 個技能 `sleep`。疲勞到遊戲的「Tired」圖示（0.7）以上、20 格內沒有殭屍時，Jev 可以選它：走到 20 格內最近的床或沙發，用遊戲本身的睡覺躺下（沒有就睡地上），睡到遊戲叫醒為止；殭屍進到 10 格內或發現角色時叫醒，改逃或打。睡覺時遊戲會自己快轉時間（第 4、6 節）。
 - **探索（tsk_46，Jack 在 cnv_132 msg_24 提的）**：附近什麼都用不上、20 格內也沒殭屍時，不再站著 `wait`，改下 `explore`：往一個隨機方向一段一段（每段 30 格）一直走，走到有容器、水源或殭屍時 Jev 照常選技能（第 6 節）。
 
 | 目錄 | 內容 |
@@ -98,7 +99,7 @@ bridge 開著的時候，另開一個終端機：
 
 ```bash
 cd bridge
-npm run cmd -- flee     # 或 fight、loot、eat、sneak、wait、explore
+npm run cmd -- flee     # 或 fight、loot、eat、sneak、sleep、wait、explore
 ```
 
 - 會印出 `[cmd] seq=<數字> skill=flee -> .../action.txt`。
@@ -113,6 +114,7 @@ npm run cmd -- flee     # 或 fight、loot、eat、sneak、wait、explore
 | `loot` | 走到最近、還沒搜過的容器，把食物、飲料、近戰武器拿進背包（先搬食物飲料，再搬武器）。先找 8 格內；8 格內沒有就找 40 格內最近的，飢餓或口渴超過 0.25 時找 100 格內（只算遊戲已載入的格子；cnv_154：在戶外 40 格內什麼都沒有時，角色又餓又渴卻一直站著）（走路用遊戲尋路，走不到的容器這次遊戲不再算、不再去）。飢餓或口渴超過 0.25（遊戲出現「Hungry」「Thirsty」圖示）時，冰箱、冷凍櫃、廚房或食品店裡的容器當作近 10 格，先去那裡。tsk_45：容器 8 格內有站著的殭屍時，殭屍每近容器 1 格就把容器當作遠 1.5 格（殭屍貼在旁邊約遠 12 格），所以差不多近的兩個容器會挑沒殭屍的那個，最近的容器旁有殭屍時可能改去別的（`Skills.LOOT_ZOMBIE_AVOID`、`LOOT_ZOMBIE_PENALTY`，在 `Skills.lua`） | 搜完一個容器（`done`，記進已搜清單）、走不到：tsk_47 起不再馬上 `failed`，這個容器記成走不到（state 的容器數、最近距離也不再算它），同一次 `loot` 直接改去下一個最近的（console：`loot: could not reach the container; trying the next one`），最多再試 3 個（`Skills.REACH_RETRIES`），都走不到才 `failed: could not reach the container (4 tried)`，沒有下一個時是 `failed: could not reach the container; no reachable container within N tiles`、逾時（`failed`，換目標時已過的時間加在新目標的逾時上）：8 格內是 30 秒；更遠是 15 秒＋每格 1.5 秒（直線距離），至少 30、最多 165 秒，例如 25 格 52 秒、40 格 75 秒、100 格 165 秒 |
 | `eat` | 口渴比飢餓高就喝，否則吃背包裡最能降低飢餓的食物。背包沒有飲料、口渴超過 0.12（遊戲第一個口渴圖示）時，走到 20 格內（飢餓或口渴超過 0.25 時 60 格內）最近的乾淨水源（水槽、水龍頭、浴缸、雨水桶；不喝受污染的水、水坑、河）喝到不渴，跟遊戲右鍵「Drink」一樣 | 吃喝動作做完（`done`）、背包沒有可吃喝的東西又沒有水源、動作沒開始、走不到水源（這個水源這次遊戲不再算；tsk_47 起同一次 `eat` 改去下一個最近的水源，最多再試 3 個，沒有別的水源時喝背包的或吃東西，都沒有才 `failed: could not reach the water source`）、超過 60 秒（`failed`；走去水源時是 30 秒＋每格 1.5 秒，至少 60 秒，例如 60 格 120 秒） |
 | `sneak`（tsk_45） | 蹲下（遊戲的潛行，`setSneaking`，跟蹲下鍵同一個開關），走到 `loot` 會去的那個容器旁（同樣避開有殭屍的容器）。直線路上 5 格內（`Skills.SNEAK_CLEARANCE`）有沒發現角色的殭屍時，先走到那隻殭屍側邊 6 格的點，再走去容器。結束時站起來 | 走到容器旁（`done: next to the container, not noticed`，接著 Jev 通常選 `loot` 搜它）、20 格內沒有殭屍（`done`）、有殭屍發現角色（`failed: noticed by a zombie N tiles away`；一開始就被發現則 `failed` 並冷卻）、沒有容器可去或走不到（`failed`）、逾時（`failed`：20 秒＋每格 3 秒，30–180 秒） |
+| `sleep`（tsk_48） | 找 20 格內（`Skills.SLEEP_BED_TILES`）、同一層最近的床或沙發（有遊戲「bed」旗標的物件，跟右鍵「Sleep」找床一樣），走到旁邊，用遊戲本身的睡覺（`ISWorldObjectContextMenu.onSleepWalkToComplete`：遊戲依疲勞和床的好壞決定睡多久，睡著時時間會快轉）躺下。沒有床、或走不到床（走路 30 秒＋每格 1.5 秒）時就地睡地上 | 遊戲叫醒角色（`done: woke up rested`）、殭屍在 10 格內（`Skills.SLEEP_WAKE_TILES`）或有殭屍發現角色（叫醒角色，`failed: woken by a zombie N tiles away`；一開始就有則 `failed: a zombie N tiles away`）、遊戲不讓睡（看得到殭屍、恐慌、疼痛；`failed: the game would not let the survivor sleep ...`）、bridge 送 `flee` 或 `fight`（停下時叫醒角色）、逾時 20 分鐘 |
 | `wait` | 什麼都不做 | 收到新指令 |
 | `explore`（tsk_46） | 不是 Jev 的選項，由 bridge 在「全部用不上、20 格內沒殭屍」時代替 `wait` 送出（第 6 節）。用遊戲尋路往 `heading=`（羅盤角度，0 北、90 東）走一段 `leg=` 格（預設 30，限 8–60；手動下沒帶 `heading` 就隨機）。終點不能站（水、牆、還沒載入）就稍微轉向（±20、40、60、90 度），都不行再縮短成 2/3、2/5。走 4 秒沒有更接近就換一條路，一段最多試 4 次。用走的，不跑 | 走到這段終點（`done: walked N tiles toward the east`）、試了 4 次都到不了或一開始就沒有能走的格子（`failed`）、超過 60 秒（`failed`） |
 
@@ -183,13 +185,14 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
    ```
    第二行在連續 3 次以上逃跑、殭屍還在 20 格內時才出現（20 格內沒有殭屍就歸零）。
 3. 呼叫 Jev（`@typesafe-ai/sdk`，`jev-latest`），一次問兩個問題：
-   - `skill`（Choice）：下一個技能是 `flee`、`fight`、`loot`、`eat`、`sneak`（tsk_45 起五個，Jack 的決定）；
+   - `skill`（Choice）：下一個技能是 `flee`、`fight`、`loot`、`eat`、`sneak`、`sleep`（tsk_45 起五個、tsk_48 起六個，都是 Jack 的決定）；
    - `danger`（Noul）：角色是不是處於立即危險。**只記錄**，給 M4 面板用，不影響決策；
 4. 決定要不要下新指令（`src/decide.ts`）：
    - 目前技能 `done` 或 `failed` → 採用 Jev 的選擇（同一個技能也會重下一次）；
    - **冷卻（M5）**：一開始就 `failed` 的技能（2 秒內，例如太飽吃不下、附近沒有容器、沒有武器）冷卻 `SKILL_COOLDOWN_SEC`（30）秒。Jev 選到冷卻中的技能 → 改下 Jev 機率最高、沒在冷卻、機率 ≥ `FALLBACK_MIN_PROBABILITY`（0.2）的技能；一個都沒有就下 `wait`。正在跑的技能不會為了 `wait` 被停掉；
    - **用不上的技能（M5）**：Jev 選的技能現在沒東西可做（20 格內沒殭屍卻選 `flee`／`fight`、40 格內（餓或渴時 100 格內）沒有還沒搜過、走得到的容器卻選 `loot`、身上沒吃沒喝、也沒有「口渴超過 0.12 且 20 格內（餓或渴時 60 格內）有乾淨水源」卻選 `eat`）→ 跟冷卻一樣改下替代技能或 `wait`，原因記 `unusable`；
    - **沒發現角色的殭屍（tsk_45）**：20 格內的殭屍都沒發現角色、最近的又在 `UNNOTICED_SAFE_TILES`（5）格外時，`flee` 算用不上（Jev 選了就改下替代技能，通常是 `loot` 或 `sneak`）。有殭屍發現角色、或沒發現的殭屍在 5 格內時照舊可以逃或打。`sneak` 在 20 格內沒有殭屍、有殭屍已經發現角色、沒有沒搜過的容器，或 mod 是舊版（state 沒有 `threats.noticedCount`，不會潛行）時算用不上。舊版 mod 沒有發現與否的欄位，`flee` 照舊：例如 d974826 上一隻在 17–20 格的殭屍會讓 `loot` 走過去、`flee` 跑 1 秒就出了 20 格、又換回 `loot`，大約 8 秒一輪（Jack，cnv_132 msg_28–29）；22d42ea 起那隻殭屍沒發現角色時 `flee` 用不上，`loot` 就繼續走。`sneak` 跑到一半有殭屍發現角色時當作閒著，Jev 選的 `flee` 或 `fight` 不必過 confidence 門檻就立刻接手（mod 那邊也會自己結束 `sneak`）；
+   - **睡覺（tsk_48）**：疲勞低於 `SLEEP_FATIGUE_MIN`（0.7，遊戲的「Tired」圖示），或 20 格內有殭屍時，`sleep` 算用不上。`sleep` 跑著時只有 `flee`、`fight` 能接手（不必過 confidence 門檻，原因記成 `wake`），其他技能都不送（原因 `asleep`），角色睡到遊戲叫醒或被殭屍吵醒。疲勞夠、可以睡時 `sleep` 不是用不上，所以不會送 `explore`。給 Jev 的描述用遊戲圖示的說法寫疲勞：0.6 以上 drowsy、0.7 tired、0.8 very tired、0.9 ridiculously tired；
    - **探索（tsk_46）**：上面幾條的結果是 `wait`，而且 20 格內沒有殭屍（tsk_45 起：或殭屍都沒發現角色、最近的在 5 格外，這時 `fight` 不算）、其他技能都用不上或在冷卻 → 改下 `explore`，原因記 `explore`，`action.txt` 多帶 `heading=`（羅盤角度）和 `leg=`（`EXPLORE_LEG_TILES`，30）。bridge 記住方向，每段走完（`explore` `done`）再問 Jev 一次，還是都用不上就同一個方向再走一段。換新方向（跟舊的差 90 度以上的隨機方向）的時機：從這個方向的起點直線走了 `EXPLORE_HEADING_TILES`（150）格、這個方向用了 `EXPLORE_HEADING_SEC`（300）秒、或上一段 `explore` `failed`（那個方向過不去）。`explore` 被別的技能打斷後回來，方向不變；
    - 目前是 `wait` 或 `explore`（mod 一開始就是 `wait`，它不會自己結束；`explore` 只是 `wait` 的代替）→ 當作閒著，採用 Jev 的選擇。所以探索途中 40 格內（餓或渴時 100 格）出現沒搜過的容器、有乾淨水源可喝，或殭屍進到 20 格內，Jev 選的 `loot`／`eat`／`flee`／`fight` 立刻接手，不必過 confidence 門檻；
    - Jev 選 `flee` → 一律立刻執行；
@@ -218,7 +221,7 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 | `kind` | `decision`（Jev 有回答）、`error`（逾時或失敗）、`fallback`（連續失敗，寫了 `wait`） |
 | `state` | 摘要：`seq`、`health`、`bitten`、`hunger`、`thirst`、`zombies`（20 格內）、`noticed`（其中發現角色的，tsk_45）、`nearest`（最近距離）、`weapon`、`weaponCondition`、`meleeWeapons`（背包裡其他近戰武器）、`food`、`drinks`、`containers`、`skill`（`名稱/狀態`） |
 | `description` | 送給 Jev 的描述全文 |
-| `jev` | `choice`、`confidence`、`probabilities`（五個技能；tsk_45 以前是四個）、`danger`、`model`、`inputTokens`；失敗時是 `null` |
+| `jev` | `choice`、`confidence`、`probabilities`（六個技能；tsk_48 以前五個、tsk_45 以前四個）、`danger`、`model`、`inputTokens`；失敗時是 `null` |
 | `error` | 失敗原因，成功時是 `null` |
 | `decision` | `{ act, skill, reason }`，失敗時是 `null` |
 | `action` | 寫進 `action.txt` 的 `{ seq, skill }`；沒寫是 `null` |
@@ -267,6 +270,7 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 | `REASK_SEC` | `5` | M5：技能在跑、state 沒明顯變化時，多久再問一次 |
 | `WAIT_REASK_SEC` | `10` | M5：同上，目前是 `wait` 或 `explore` 時 |
 | `UNNOTICED_SAFE_TILES` | `5` | tsk_45：殭屍都沒發現角色時，最近的殭屍在幾格外 `flee` 就算用不上 |
+| `SLEEP_FATIGUE_MIN` | `0.7` | tsk_48：疲勞到多少 `sleep` 才用得上（遊戲的「Tired」圖示） |
 | `EXPLORE_LEG_TILES` | `30` | tsk_46：`explore` 一段走幾格（8–60） |
 | `EXPLORE_HEADING_TILES` | `150` | tsk_46：同一個方向直線走了幾格就換方向 |
 | `EXPLORE_HEADING_SEC` | `300` | tsk_46：同一個方向用了幾秒就換方向 |
@@ -316,7 +320,7 @@ npm run cmd -- horde 15
 | 區塊 | 內容 |
 | --- | --- |
 | 目前技能 | 技能（`explore` 顯示「探索」）、狀態（執行中／完成／失敗）、已執行秒數。右上角 `● 即時` 表示連著 bridge；斷了會每秒自己重連 |
-| Jev 的選擇機率 | 最新一次回答的五個技能（逃跑、戰鬥、搜刮、吃喝、潛行）機率長條，`◀` 是 Jev 選的那個。Jev 沒回答時保留上一次的 |
+| Jev 的選擇機率 | 最新一次回答的六個技能（逃跑、戰鬥、搜刮、吃喝、潛行、睡覺）機率長條，`◀` 是 Jev 選的那個。Jev 沒回答時保留上一次的 |
 | 立即危險 | Noul 問題「是否處於立即危險」的機率（M3 的 `danger`），只顯示，不影響決策 |
 | 角色狀態 | 血量、飢餓、口渴、20 格內殭屍數。血量低於 40%、殭屍 5 隻以上變紅 |
 | 最近 10 筆決策 | 新的在上面：時間、Jev 選的技能和它的機率、`→ 新技能`（寫了 `action.txt`）或「維持」「信心不足，維持」；都用不上、改去探索時是「（附近都用不上）→ 探索」；**黃底加 ⇄ 的是真的換了技能**（同一個技能結束後重下不算）。Jev 沒回應的那次是紅字 |
@@ -395,6 +399,15 @@ npm run cmd -- horde 20     # 1 到 40 隻
 - 每隻都設成已經發現角色、往角色走過來（`spotted`、`pathToCharacter`）。
 - 不會開 god mode，也不會跑任何技能：角色怎麼反應由自動模式的 Jev 決定。
 - 結果印 `[JevPlays] testkit: horde spawned 15 of 15 zombies 6-12 tiles off`，畫面上方的橫幅也會顯示。用 `npm run cmd -- clearzombies 20` 清掉。
+
+### 讓角色很累（tired，tsk_48）
+
+```bash
+npm run cmd -- tired
+```
+
+- 把疲勞設成 0.9（遊戲的「Ridiculously Tired」圖示，`TestKit.TIRED_FATIGUE`），不用等就能看 `sleep`：20 格內沒有殭屍時，Jev 應該會選睡覺。只在測試存檔用。
+- 結果印 `[JevPlays] testkit: tired: tiredness set to 0.90`，橫幅也會顯示。
 
 ## 測試用：一個指令跑一個技能情境（scenario）
 

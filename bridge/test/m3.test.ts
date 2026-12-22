@@ -116,7 +116,7 @@ describe('decide (the switch rule)', () => {
   });
 
   it('M5: a cooling choice goes to Jev`s next likely skill that is not cooling', () => {
-    const probs = { flee: 0.01, fight: 0.01, loot: 0.4, eat: 0.58, sneak: 0 };
+    const probs = { flee: 0.01, fight: 0.01, loot: 0.4, eat: 0.58, sneak: 0, sleep: 0 };
     expect(d({ name: 'eat', status: 'failed', elapsedSec: 0 }, ans('eat', 0.58, probs), T, ['eat'])).toEqual({
       act: true,
       skill: 'loot',
@@ -126,7 +126,7 @@ describe('decide (the switch rule)', () => {
 
   it('M5: the eat <-> loot swap ends in wait when every likely skill is cooling', () => {
     // the log of tsk_37: eat .94, loot .04, both failing at once
-    const probs = { flee: 0.01, fight: 0.01, loot: 0.04, eat: 0.94, sneak: 0 };
+    const probs = { flee: 0.01, fight: 0.01, loot: 0.04, eat: 0.94, sneak: 0, sleep: 0 };
     expect(d({ name: 'loot', status: 'failed', elapsedSec: 0 }, ans('eat', 0.94, probs), T, ['eat', 'loot'])).toEqual({
       act: true,
       skill: 'wait',
@@ -145,7 +145,7 @@ describe('decide (the switch rule)', () => {
   });
 
   it('M5: a cooling flee stands in with fight when Jev finds fight likely enough', () => {
-    const probs = { flee: 0.65, fight: 0.3, loot: 0.02, eat: 0.03, sneak: 0 };
+    const probs = { flee: 0.65, fight: 0.3, loot: 0.02, eat: 0.03, sneak: 0, sleep: 0 };
     expect(d({ name: 'flee', status: 'failed', elapsedSec: 0 }, ans('flee', 0.65, probs), T, ['flee'])).toEqual({
       act: true,
       skill: 'fight',
@@ -159,7 +159,7 @@ describe('toJevAnswer (the SDK result shape)', () => {
     model: 'jev-1',
     usage: { input_tokens: 150, output_tokens: 0 },
     answers: {
-      skill: { type: 'choice', choice: 'flee', confidence: 0.7, probabilities: { flee: 0.7, fight: 0.2, loot: 0.05, eat: 0.05, sneak: 0 } },
+      skill: { type: 'choice', choice: 'flee', confidence: 0.7, probabilities: { flee: 0.7, fight: 0.2, loot: 0.05, eat: 0.05, sneak: 0, sleep: 0 } },
       danger: { type: 'noul', noul: 0.9 },
     },
   };
@@ -168,7 +168,7 @@ describe('toJevAnswer (the SDK result shape)', () => {
     expect(toJevAnswer(raw)).toEqual({
       choice: 'flee',
       confidence: 0.7,
-      probabilities: { flee: 0.7, fight: 0.2, loot: 0.05, eat: 0.05, sneak: 0 },
+      probabilities: { flee: 0.7, fight: 0.2, loot: 0.05, eat: 0.05, sneak: 0, sleep: 0 },
       danger: 0.9,
       model: 'jev-1',
       inputTokens: 150,
@@ -187,8 +187,8 @@ describe('toJevAnswer (the SDK result shape)', () => {
     ).toThrow(/no probability for eat/);
   });
 
-  it('describes all five skills (sneak since tsk_45), and wait is not one of them', () => {
-    expect(Object.keys(SKILL_CRITERIA)).toEqual(['flee', 'fight', 'loot', 'eat', 'sneak']);
+  it('describes all six skills (sneak since tsk_45, sleep since tsk_48), and wait is not one of them', () => {
+    expect(Object.keys(SKILL_CRITERIA)).toEqual(['flee', 'fight', 'loot', 'eat', 'sneak', 'sleep']);
     expect(JEV_SKILLS).not.toContain('wait');
   });
 });
@@ -273,7 +273,7 @@ describe('Autopilot', () => {
     expect(r).toMatchObject({
       kind: 'decision',
       state: { seq: 2, health: 0.82, zombies: 7, nearest: 3.2, weapon: 'Baseball Bat', weaponCondition: 0.7, skill: 'wait/running' },
-      jev: { choice: 'loot', confidence: 0.55, danger: 0.2, probabilities: { flee: 0.15, fight: 0.15, loot: 0.55, eat: 0.15, sneak: 0.15 } },
+      jev: { choice: 'loot', confidence: 0.55, danger: 0.2, probabilities: { flee: 0.15, fight: 0.15, loot: 0.55, eat: 0.15, sneak: 0.15, sleep: 0.15 } },
       error: null,
       decision: { act: true, skill: 'loot', reason: 'idle' },
       action: { seq: cmd.seq, skill: 'loot' },
@@ -283,7 +283,7 @@ describe('Autopilot', () => {
     expect(r!.description).toContain('Zombies: 7 zombies within 20 tiles');
     expect(new Date(r!.time).getTime()).toBe(clock);
     expect(lines.at(-1)).toMatch(
-      /^\[jev\] #2 hp 82% zeds 7 \(3\.2\) Baseball Bat 70% \| flee \.15 fight \.15 loot \.55 eat \.15 sneak \.15 \| danger \.20 \| \d+ ms \| wait\/running -> loot \(idle\) seq \d+$/,
+      /^\[jev\] #2 hp 82% zeds 7 \(3\.2\) Baseball Bat 70% \| flee \.15 fight \.15 loot \.55 eat \.15 sneak \.15 sleep \.15 \| danger \.20 \| \d+ ms \| wait\/running -> loot \(idle\) seq \d+$/,
     );
   });
 
@@ -493,6 +493,13 @@ describe('loadAutopilotConfig', () => {
     } catch (err) {
       expect((err as Error).message).not.toContain('sk-secret-value');
     }
+  });
+});
+
+describe('tired (test only, tsk_48)', () => {
+  it('travels as kit=tired', () => {
+    expect(formatTestkit({ seq: 5, kit: 'tired' })).toBe('seq=5\nkit=tired\n');
+    expect(parseTestkit('seq=5\nkit=tired\n')).toEqual({ seq: 5, kit: 'tired' });
   });
 });
 

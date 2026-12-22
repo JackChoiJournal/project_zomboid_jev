@@ -12,6 +12,9 @@
 --   seq=1765467000123
 --   count=15
 --   kit=horde
+-- And one for the sleep check (tsk_48):
+--   tired      set the player's tiredness to TestKit.TIRED_FATIGUE (0.9, the game's "Ridiculously
+--              Tired" icon) so sleep can be seen without waiting (`npm run cmd -- tired`).
 -- This is not a skill: it is not in Action.SKILLS and never reaches the skill list Jev picks from.
 -- Every item it adds is marked in its modData, so `clear` takes back only what testkit added.
 -- Item names are from the B42 scripts (media/scripts/generated/items/weapon.txt, normal.txt).
@@ -27,8 +30,9 @@ TestKit.MARK = 'JevPlaysTestkit'
 -- No kit name is a prefix of another, so a cut-off kit line never reads as a different kit
 -- (that is why clearzombies is `nozombies` here: `clear` would be a prefix of it).
 TestKit.KITS = { gun = true, emptygun = true, melee = true, all = true, clear = true, revive = true,
-    nozombies = true, horde = true }
+    nozombies = true, horde = true, tired = true }
 TestKit.REVIVE_RANGE = 10   -- revive clears zombies this close, as a scenario does before it starts
+TestKit.TIRED_FATIGUE = 0.9 -- tiredness the tired kit sets
 TestKit.HORDE_COUNT = 12    -- zombies horde spawns when no count is given
 TestKit.HORDE_MAX = 40      -- most one horde command spawns
 TestKit.HORDE_MIN_DIST, TestKit.HORDE_MAX_DIST = 6, 12
@@ -192,6 +196,10 @@ function TestKit.run(player, kit, range, count)
         if kit == 'clear' then return clear(player) end
         if kit == 'revive' then return revive(player) end
         if kit == 'nozombies' then return noZombies(player, range) end
+        if kit == 'tired' then
+            player:getStats():set(CharacterStat.FATIGUE, TestKit.TIRED_FATIGUE)
+            return string.format('tired: tiredness set to %.2f', TestKit.TIRED_FATIGUE)
+        end
         if kit == 'horde' then
             local asked = count or TestKit.HORDE_COUNT
             local n = horde(player, asked)
@@ -209,7 +217,7 @@ TestKit.BANNER_MS = 6000   -- a revive / clearzombies result stays on the banner
 --- The banner line for a testkit result (tsk_28): revive, clearzombies and horde; nil for the
 --- item kits, which scenarios use quietly. { text, color }.
 function TestKit.bannerLine(kit, result)
-    if kit == 'horde' then
+    if kit == 'horde' or kit == 'tired' then
         local Banner = require('JevPlays/Banner')
         local failed = string.find(result, ' failed: ', 1, true) or string.find(result, 'spawned 0 of', 1, true)
         return { text = result, color = failed and Banner.RED or Banner.GREEN }

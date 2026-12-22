@@ -3614,6 +3614,25 @@ describe('M3: state for Jev and the horde kit (tsk_34)', () => {
     expect(out.running).toBe('false');
   });
 
+  it('tired (tsk_48) sets tiredness to 0.9 and is shown on the banner', () => {
+    const out = runLua(`
+      local TestKit = require('JevPlays/TestKit')
+      CharacterStat.FATIGUE = {}
+      local set = {}
+      function PLAYER:getStats() return { set = function(_, e, v) set[#set + 1] = { fatigue = e == CharacterStat.FATIGUE, v = v } end } end
+      local parsed = TestKit.parse('seq=4\\nkit=tired\\n', nil)
+      local line = TestKit.run(PLAYER, 'tired')
+      local banner = TestKit.bannerLine('tired', line)
+      return { parsed = parsed, line = line, set = set, banner = banner and banner.text }
+    `);
+    expect(out).toEqual({
+      parsed: { seq: 4, kit: 'tired' },
+      line: 'tired: tiredness set to 0.90',
+      set: [{ fatigue: true, v: 0.9 }],
+      banner: 'tired: tiredness set to 0.90',
+    });
+  });
+
   it('parses count for horde: 1 to 40', () => {
     const out = runLua(`
       local TestKit = require('JevPlays/TestKit')
@@ -4249,5 +4268,154 @@ describe('zombies that noticed the player, loot avoiding zombies, and sneak (tsk
       return { sneaking = PLAYER.sneaking, status = run.status }
     `);
     expect(out).toEqual({ sneaking: false, status: 'failed' });
+  });
+});
+
+describe('sleep lies down on a bed or sofa, else the floor, and wakes for zombies (tsk_48)', () => {
+  // BEDS["x,y"] = true: a sprite with the game's bed flag there. The game's sleep is a stand-in that
+  // records the bed and puts the player to sleep unless SLEEP_REFUSED.
+  const WORLD = String.raw`
+    BEDS, SLEPT = {}, {}
+    IsoFlagType = { bed = 'bed' }
+    function getCell()
+      return {
+        getZombieList = function() return LIST(ZOMBIES) end,
+        getGridSquare = function(_, x, y)
+          local s = SQUARE(x, y)
+          function s:getObjects()
+            if not BEDS[x .. ',' .. y] then return LIST({}) end
+            local props = { has = function(_, f) return f == IsoFlagType.bed end }
+            return LIST({ { square = s, getSprite = function() return { getProperties = function() return props end } end } })
+          end
+          return s
+        end,
+      }
+    end
+    function PLAYER:getCurrentSquare() return SQUARE(math.floor(self.x), math.floor(self.y)) end
+    function PLAYER:getPlayerNum() return 0 end
+    function PLAYER:isAsleep() return self.asleep == true end
+    function PLAYER:forceAwake() self.asleep = false; self.woken = true end
+    AdjacentFreeTileFinder = {
+      Find = function(sq) return SQUARE(sq.x - 1, sq.y) end,
+      isTileOrAdjacent = function(a, b) return math.abs(a.x - b.x) <= 1 and math.abs(a.y - b.y) <= 1 end,
+    }
+    ISWorldObjectContextMenu = { onSleepWalkToComplete = function(num, bed)
+      SLEPT[#SLEPT + 1] = bed and (bed.square.x .. ',' .. bed.square.y) or 'floor'
+      if not SLEEP_REFUSED then PLAYER.asleep = true end
+    end }
+    PLAYER.asleep, PLAYER.woken = false, false
+    local Skills = require('JevPlays/Skills')
+  `;
+
+  it('walks to the nearest bed, then lies down with the game sleep', () => {
+    const out = runLua(`
+      ${WORLD}
+      BEDS['106,100'] = true
+      BEDS['112,100'] = true
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      local walkTo = run.walk and run.walk.target
+      local first = { status = run.status, x = walkTo and walkTo.x, slept = #SLEPT }
+      PLAYER.x = 105.5
+      FINISH_QUEUE()
+      Skills.update(run, PLAYER, 5000)
+      Skills.update(run, PLAYER, 6000)
+      local r = { first = first, status = run.status, slept = SLEPT, asleep = PLAYER.asleep, logged = LOG[#LOG] }
+      PLAYER.x = 100.5
+      return r
+    `);
+    expect(out).toEqual({
+      first: { status: 'running', x: 105, slept: 0 },
+      status: 'running',
+      slept: ['106,100'],
+      asleep: true,
+      logged: '[JevPlays] sleep: lying down on a bed 6.0 tiles away',
+    });
+  });
+
+  it('no bed within 20 tiles: sleeps on the floor where it stands', () => {
+    const out = runLua(`
+      ${WORLD}
+      BEDS['125,100'] = true          -- 25 tiles: too far
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      return { status = run.status, slept = SLEPT, asleep = PLAYER.asleep }
+    `);
+    expect(out).toEqual({ status: 'running', slept: ['floor'], asleep: true });
+  });
+
+  it('a bed it cannot walk to: sleeps on the floor after the walk fails', () => {
+    const out = runLua(`
+      ${WORLD}
+      BEDS['106,100'] = true
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      FINISH_QUEUE()                    -- no path: the player did not move
+      Skills.update(run, PLAYER, 300)
+      return { status = run.status, slept = SLEPT }
+    `);
+    expect(out).toEqual({ status: 'running', slept: ['floor'] });
+  });
+
+  it('done when the game wakes the player rested', () => {
+    const out = runLua(`
+      ${WORLD}
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 1000)
+      local mid = run.status
+      PLAYER.asleep = false             -- the game woke the player at its wake-up time
+      Skills.update(run, PLAYER, 90000)
+      return { mid = mid, status = run.status, reason = run.reason }
+    `);
+    expect(out).toEqual({ mid: 'running', status: 'done', reason: 'woke up rested' });
+  });
+
+  it('a zombie within 10 tiles, or one that noticed the player, wakes it and sleep fails', () => {
+    const out = runLua(`
+      ${WORLD}
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 1000)
+      local far = ZOMBIE(115.5, 100.5)  -- 15 tiles, has not noticed
+      Skills.update(run, PLAYER, 2000)
+      local mid = { status = run.status, asleep = PLAYER.asleep }
+      far.x = 108.5                     -- 8 tiles
+      Skills.update(run, PLAYER, 3000)
+      local near = { status = run.status, reason = run.reason, woken = PLAYER.woken }
+      -- another night: a zombie 15 tiles off that noticed the player
+      PLAYER.woken = false
+      far.x = 115.5
+      function far:getTarget() return PLAYER end
+      local run2 = Skills.start('sleep', PLAYER, 4000, 2)
+      return { mid = mid, near = near, second = { status = run2.status, reason = run2.reason } }
+    `);
+    expect(out).toEqual({
+      mid: { status: 'running', asleep: true },
+      near: { status: 'failed', reason: 'woken by a zombie 8.0 tiles away', woken: true },
+      second: { status: 'failed', reason: 'a zombie 15.0 tiles away' },
+    });
+  });
+
+  it('the game will not let the player sleep: sleep fails', () => {
+    const out = runLua(`
+      ${WORLD}
+      SLEEP_REFUSED = true
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 500)
+      SLEEP_REFUSED = nil
+      return { status = run.status, reason = run.reason }
+    `);
+    expect(out).toEqual({ status: 'failed', reason: 'the game would not let the survivor sleep (zombies in sight, panic or pain)' });
+  });
+
+  it('stopped by the bridge (flee or fight) while asleep: the player is woken', () => {
+    const out = runLua(`
+      ${WORLD}
+      local run = Skills.start('sleep', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 1000)
+      Skills.stop(run, PLAYER, 2000)
+      return { status = run.status, woken = PLAYER.woken, asleep = PLAYER.asleep }
+    `);
+    expect(out).toEqual({ status: 'failed', woken: true, asleep: false });
+  });
+
+  it('action.txt accepts sleep', () => {
+    expect(runLua(`return require('JevPlays/Action').parse('seq=3\\nskill=sleep\\n', 2)`)).toEqual({ seq: 3, skill: 'sleep' });
   });
 });

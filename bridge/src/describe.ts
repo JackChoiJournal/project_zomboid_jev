@@ -44,6 +44,13 @@ export const THIRST_LEVELS = [
   [0.25, 'thirsty'],
   [0.12, 'slightly thirsty'],
 ] as const;
+/** The game's tired icons (MoodleStat.TIRED in the B42 jar), tsk_48. */
+export const TIRED_LEVELS = [
+  [0.9, 'ridiculously tired'],
+  [0.8, 'very tired'],
+  [0.7, 'tired'],
+  [0.6, 'drowsy'],
+] as const;
 /** From here hunger or thirst is a need (the game's second icon level, "Hungry" / "Thirsty"). */
 export const NEED_LEVEL = 0.25;
 /** Thirst above this makes clean water worth walking to (the first thirst icon); eat does so. */
@@ -58,7 +65,7 @@ function levelWord(v: number, levels: readonly (readonly [number, string])[], no
 export function describeNeeds(s: GameState): string[] {
   const p = s.player;
   const lines = [
-    `Hunger ${pct(p.hunger)} (${levelWord(p.hunger, HUNGER_LEVELS, 'not hungry')}), thirst ${pct(p.thirst)} (${levelWord(p.thirst, THIRST_LEVELS, 'not thirsty')}), tiredness ${pct(p.fatigue)}, panic ${pct(p.panic)}.`,
+    `Hunger ${pct(p.hunger)} (${levelWord(p.hunger, HUNGER_LEVELS, 'not hungry')}), thirst ${pct(p.thirst)} (${levelWord(p.thirst, THIRST_LEVELS, 'not thirsty')}), tiredness ${pct(p.fatigue)} (${levelWord(p.fatigue, TIRED_LEVELS, 'not tired')}), panic ${pct(p.panic)}.`,
     `Carrying ${plural(s.inventory.food, 'food item')} and ${plural(s.inventory.drinks, 'drink')}.`,
   ];
   const lacks: string[] = [];

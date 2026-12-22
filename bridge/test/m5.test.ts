@@ -75,16 +75,17 @@ describe('clearChange', () => {
 describe('unusable skills', () => {
   it('flee and fight need a zombie, loot a container, eat something to eat or drink', () => {
     const s = makeState(1);
-    expect([...unusableSkills(StateSchema.parse({ ...s, threats: { ...s.threats, noticedCount: 0 } }))]).toEqual([]);
-    expect([...unusableSkills(s)]).toEqual(['sneak']); // an older mod without noticedCount cannot sneak
+    // sleep: zombies within 20 and not tired (tsk_48)
+    expect([...unusableSkills(StateSchema.parse({ ...s, threats: { ...s.threats, noticedCount: 0 } }))]).toEqual(['sleep']);
+    expect([...unusableSkills(s)]).toEqual(['sneak', 'sleep']); // an older mod without noticedCount cannot sneak
     const empty = makeState(1, { threats: calm, inventory: { food: 0, drinks: 0 } });
     expect([...unusableSkills(StateSchema.parse({ ...empty, world: { ...empty.world, unlootedContainersNearby: 0 } }))].sort()).toEqual(
-      ['eat', 'fight', 'flee', 'loot', 'sneak'],
+      ['eat', 'fight', 'flee', 'loot', 'sleep', 'sneak'],
     );
   });
 
   it('a pick with nothing to work on goes to a usable stand-in, else wait (M5 run: fled from nobody)', () => {
-    const probs = { flee: 0.45, fight: 0.05, loot: 0.1, eat: 0.4, sneak: 0 };
+    const probs = { flee: 0.45, fight: 0.05, loot: 0.1, eat: 0.4, sneak: 0, sleep: 0 };
     const a = { choice: 'flee' as const, confidence: 0.45, probabilities: probs };
     const unusable = unusableSkills(makeState(1, { threats: calm }));
     expect(decide({ current: run('wait', 10), answer: a, threshold: 0.6, unusable })).toEqual({ act: true, skill: 'eat', reason: 'unusable' });
@@ -138,17 +139,17 @@ describe('hunger, thirst and water (tsk_44)', () => {
   it('uses the game icon words and says when nothing is carried for the need', () => {
     // Jack's run: hunger 45%, thirst 53%, nothing carried, no water near
     expect(describeNeeds(st(0.45, 0.53, 0, 0))).toEqual([
-      'Hunger 45% (hungry), thirst 53% (thirsty), tiredness 40%, panic 60%.',
+      'Hunger 45% (hungry), thirst 53% (thirsty), tiredness 40% (not tired), panic 60%.',
       'Carrying 0 food items and 0 drinks.',
       'Hungry and carrying no food; thirsty and carrying no drink.',
       'No clean water (sink, tap, bath or barrel) within 20 tiles.',
     ]);
     expect(describeNeeds(st(0.75, 0.05, 2, 0))).toEqual([
-      'Hunger 75% (starving), thirst 5% (not thirsty), tiredness 40%, panic 60%.',
+      'Hunger 75% (starving), thirst 5% (not thirsty), tiredness 40% (not tired), panic 60%.',
       'Carrying 2 food items and 0 drinks.',
     ]);
     expect(describeNeeds(st(0.1, 0.3, 0, 0, 5.6))).toEqual([
-      'Hunger 10% (not hungry), thirst 30% (thirsty), tiredness 40%, panic 60%.',
+      'Hunger 10% (not hungry), thirst 30% (thirsty), tiredness 40% (not tired), panic 60%.',
       'Carrying 0 food items and 0 drinks.',
       'Thirsty and carrying no drink.',
       'Clean water (sink, tap, bath or barrel) 6 tiles away; eat drinks from it.',

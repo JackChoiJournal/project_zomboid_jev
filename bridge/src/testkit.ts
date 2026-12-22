@@ -5,6 +5,8 @@
 //   npm run cmd -- clearzombies [n]    clear zombies within n tiles (10 when left out, 1-MAX_RANGE)
 // and set up the M3 crowd check (tsk_34):
 //   npm run cmd -- horde [n]           spawn n zombies (12 when left out, 1-MAX_HORDE) 6-12 tiles off
+// and the sleep check (tsk_48):
+//   npm run cmd -- tired               set tiredness to 0.9 (the mod's TestKit.TIRED_FATIGUE)
 // Writes <dataDir>/testkit.txt (config.ts: mod_storage/jevplays/JevPlays from game 42.23, Lua/JevPlays before); the mod's TestKit.lua reads it. This is not a skill:
 // it is kept out of SKILLS (action.ts), so it never reaches the list Jev picks skills from.
 import { readFile } from 'node:fs/promises';
@@ -14,7 +16,7 @@ import type { GameState } from './state.js';
 export const KITS = ['gun', 'emptygun', 'melee', 'all', 'clear'] as const;
 /** Sent by their own commands (revive, clearzombies), not by `testkit <kit>`. No kit name is a
  * prefix of another (the mod relies on it), so clearzombies travels as `nozombies`. */
-export const RESCUE_KITS = ['revive', 'nozombies', 'horde'] as const;
+export const RESCUE_KITS = ['revive', 'nozombies', 'horde', 'tired'] as const;
 export type Kit = (typeof KITS)[number] | (typeof RESCUE_KITS)[number];
 /** clearzombies range limit: Rescue.MAX_RANGE in the mod. */
 export const MAX_RANGE = 50;

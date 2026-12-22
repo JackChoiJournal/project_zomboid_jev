@@ -24,7 +24,7 @@ import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { nextSeq, parseAction, writeActionFile, type ActionCommand, type Skill } from './action.js';
 import { clearChange } from './change.js';
-import { decide, FAILED_AT_ONCE_SEC, UNNOTICED_SAFE_TILES, unusableSkills, type Decision } from './decide.js';
+import { decide, FAILED_AT_ONCE_SEC, SLEEP_FATIGUE_MIN, UNNOTICED_SAFE_TILES, unusableSkills, type Decision } from './decide.js';
 import { describeState, stateSummary } from './describe.js';
 import { canExplore, DEFAULT_EXPLORE, Heading, type ExploreSettings } from './explore.js';
 import { isJevSkill, JEV_SKILLS, type JevAnswer, type JevClient, type JevSkill } from './jev.js';
@@ -51,6 +51,8 @@ export interface AutopilotSettings {
   explore: ExploreSettings;
   /** tsk_45: with no zombie noticing the survivor, flee is unusable unless one is this near (UNNOTICED_SAFE_TILES). */
   unnoticedSafeTiles: number;
+  /** tsk_48: sleep is usable from this tiredness, with no zombie within 20 tiles (SLEEP_FATIGUE_MIN). */
+  sleepFatigueMin: number;
 }
 
 export const DEFAULT_SETTINGS: AutopilotSettings = {
@@ -67,6 +69,7 @@ export const DEFAULT_SETTINGS: AutopilotSettings = {
   waitReaskMs: 10000,
   explore: DEFAULT_EXPLORE,
   unnoticedSafeTiles: UNNOTICED_SAFE_TILES,
+  sleepFatigueMin: SLEEP_FATIGUE_MIN,
 };
 
 export interface AutopilotDeps {
@@ -317,7 +320,7 @@ export class Autopilot {
     if (answer) {
       this.failures = 0;
       const safe = this.deps.settings.unnoticedSafeTiles;
-      const unusable = unusableSkills(state, safe);
+      const unusable = unusableSkills(state, safe, this.deps.settings.sleepFatigueMin);
       const decision = decide({
         current: state.skill,
         answer,

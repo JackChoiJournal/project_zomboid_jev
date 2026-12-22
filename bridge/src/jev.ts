@@ -2,16 +2,16 @@
 // JevClient interface, so the unit tests run with a fake client and never call the API.
 //
 // One systemOne call per decision carries two questions:
-//   skill   a Choice: which skill to run next (flee, fight, loot, eat, sneak);
+//   skill   a Choice: which skill to run next (flee, fight, loot, eat, sneak, sleep);
 //   danger  a Noul: is the character in immediate danger. Only logged (for the M4 panel); it
 //           does not change the decision.
 import { choice, noul, TypeSafeClient } from '@typesafe-ai/sdk';
 
 /**
  * The skills Jev picks from. wait is not one: the bridge writes it only when Jev keeps failing.
- * sneak is the fifth (tsk_45, Jack's choice "A+B" in cnv_146).
+ * sneak is the fifth (tsk_45, Jack's choice "A+B" in cnv_146), sleep the sixth (tsk_48, Jack chose A in cnv_155).
  */
-export const JEV_SKILLS = ['flee', 'fight', 'loot', 'eat', 'sneak'] as const;
+export const JEV_SKILLS = ['flee', 'fight', 'loot', 'eat', 'sneak', 'sleep'] as const;
 export type JevSkill = (typeof JEV_SKILLS)[number];
 
 export interface JevAnswer {
@@ -40,6 +40,7 @@ export const SKILL_CRITERIA = {
   loot: 'Walk to the nearest unsearched container (within 8 tiles, or up to 40 tiles away when none is nearer, 100 when hungry or thirsty; when hungry or thirsty, fridges and kitchen containers first; a container with zombies near it counts as farther) and take its food and drinks, then melee weapons.',
   eat: 'Eat or drink something from the inventory, whichever of hunger and thirst is higher; with no drink carried, walk to clean water (sink, tap, bath or barrel) within 20 tiles (60 when hungry or thirsty) and drink there.',
   sneak: 'Crouch and walk slowly to the container loot would go to, going round the zombies that have not noticed the survivor; ends next to the container, when a zombie notices the survivor, or when no zombie is within 20 tiles.',
+  sleep: 'Walk to the nearest bed or sofa within 20 tiles (the floor when there is none) and sleep there with the game\'s own sleep; ends when rested, or when a zombie comes within 10 tiles or notices the survivor and wakes it.',
 } as const satisfies Record<JevSkill, string>;
 
 export const DANGER_QUESTION = 'Is the survivor in immediate danger of being bitten or killed?';

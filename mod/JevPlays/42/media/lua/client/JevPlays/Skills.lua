@@ -1,4 +1,4 @@
--- The skills the bridge can ask for: flee, fight, loot, eat, sneak, wait, explore.
+-- The skills the bridge can ask for: flee, fight, loot, eat, sneak, sleep, wait, explore.
 -- Each skill queues the game's own timed actions (ISTimedActionQueue) and pathfinding;
 -- nothing simulates key presses. Classes were checked against the Build 42 game Lua
 -- (media/lua/client/TimedActions, media/lua/shared/TimedActions, luautils).
@@ -23,7 +23,7 @@ Skills.WEAPON_ORDER = { 'melee' }
 Skills.FIGHT_RANGE = 6
 
 -- Real-time limits from the plan. eat has none in the plan; 60 s only keeps it from hanging.
-Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000, sneak = 60000, explore = 60000 }
+Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000, sneak = 60000, explore = 60000, sleep = 1200000 }
 
 local FLEE_SAFE_RADIUS = 20
 local FLEE_MIN_DIST, FLEE_MAX_DIST = 10, 15
@@ -2039,6 +2039,130 @@ function sneak.stop(run, player)
 end
 
 ----------------------------------------------------------------------------------------------
+-- sleep (tsk_48, Jack chose A in cnv_155): walk next to the nearest bed or sofa (a sprite with the
+-- game's bed flag, as the right-click Sleep option finds them) within SLEEP_BED_TILES on the
+-- player's floor and lie down with the game's own sleep (ISWorldObjectContextMenu.onSleepWalkToComplete:
+-- it picks how long to sleep from tiredness and the bed, and the game speeds time up while asleep).
+-- With no bed, or none it can walk to, it sleeps on the floor where it stands.
+-- Ends: done when the game wakes the player (slept enough); failed when the game will not let the
+-- player sleep (zombies in sight, panic, pain), or when a zombie comes within SLEEP_WAKE_TILES or
+-- notices the player (the player is woken, player:forceAwake()); the bridge's flee or fight stop it
+-- too, and stopping wakes the player. Timeout 20 min (the walk to the bed: 30 s + 1.5 s a tile).
+
+local sleep = {}
+Skills.SLEEP_BED_TILES = 20
+Skills.SLEEP_WAKE_TILES = 10
+local SLEEP_WALK_BASE_MS = 30000
+
+local function isBed(obj)
+    local ok, yes = pcall(function()
+        local sprite = obj:getSprite()
+        return sprite ~= nil and sprite:getProperties():has(IsoFlagType.bed)
+    end)
+    return ok and yes == true
+end
+
+--- Beds and sofas within radius on the player's floor, nearest first: { object, square, dist }.
+function Skills.findBeds(player, radius)
+    radius = radius or Skills.SLEEP_BED_TILES
+    local cell = getCell()
+    local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
+    local found = {}
+    for x = px - radius, px + radius do
+        for y = py - radius, py + radius do
+            local sq = cell:getGridSquare(x, y, pz)
+            if sq then
+                local objects = sq:getObjects()
+                for i = 0, objects:size() - 1 do
+                    local obj = objects:get(i)
+                    if isBed(obj) then
+                        local dx, dy = x + 0.5 - player:getX(), y + 0.5 - player:getY()
+                        local dist = math.sqrt(dx * dx + dy * dy)
+                        if dist <= radius then
+                            found[#found + 1] = { object = obj, square = sq, dist = dist }
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.dist < b.dist end)
+    return found
+end
+
+local function isAsleep(player)
+    local ok, yes = pcall(function() return player:isAsleep() end)
+    return ok and yes == true
+end
+
+--- A zombie close enough to wake the player: within SLEEP_WAKE_TILES, or one that has noticed it.
+local function wakingZombie(player)
+    for _, f in ipairs(zombiesNear(player, SNEAK_RADIUS)) do
+        if f.dist <= Skills.SLEEP_WAKE_TILES or State.zombieNoticed(f.zombie, player) then return f end
+    end
+    return nil
+end
+
+local function lieDown(run, player, bed)
+    local num = 0
+    pcall(function() num = player:getPlayerNum() end)
+    run.bed = bed
+    run.phase = 'lying'
+    ISWorldObjectContextMenu.onSleepWalkToComplete(num, bed and bed.object or nil)
+    log(string.format('sleep: lying down %s', bed and string.format('on a bed %.1f tiles away', bed.dist) or 'on the floor'))
+end
+
+function sleep.start(run, player, now)
+    local near = wakingZombie(player)
+    if near then return 'failed', string.format('a zombie %.1f tiles away', near.dist) end
+    for _, bed in ipairs(Skills.findBeds(player)) do
+        if AdjacentFreeTileFinder.isTileOrAdjacent(player:getCurrentSquare(), bed.square) then
+            lieDown(run, player, bed)
+            return nil
+        end
+        local adjacent = AdjacentFreeTileFinder.Find(bed.square, player)
+        if adjacent then
+            run.bed, run.phase = bed, 'walking'
+            run.walkUntil = (now or 0) + SLEEP_WALK_BASE_MS + math.ceil(bed.dist) * 1500
+            run.walk = ISWalkToTimedAction:new(player, adjacent)
+            ISTimedActionQueue.add(run.walk)
+            log(string.format('sleep: walking to a bed %.1f tiles away', bed.dist))
+            return nil
+        end
+    end
+    lieDown(run, player, nil)
+    return nil
+end
+
+function sleep.update(run, player, now)
+    local near = wakingZombie(player)
+    if near then
+        pcall(function() player:forceAwake() end)
+        return 'failed', string.format('woken by a zombie %.1f tiles away', near.dist)
+    end
+    if run.phase == 'walking' then
+        if queued(run.walk) and (now or 0) < run.walkUntil then return nil end
+        pcall(ISTimedActionQueue.clear, player)
+        local there = AdjacentFreeTileFinder.isTileOrAdjacent(player:getCurrentSquare(), run.bed.square)
+        if not there then log('sleep: could not reach the bed; sleeping on the floor') end
+        lieDown(run, player, there and run.bed or nil)
+        return nil
+    end
+    if run.phase == 'lying' then
+        if not isAsleep(player) then return 'failed', 'the game would not let the survivor sleep (zombies in sight, panic or pain)' end
+        run.phase = 'asleep'
+        return nil
+    end
+    if not isAsleep(player) then return 'done', 'woke up rested' end
+    return nil
+end
+
+function sleep.stop(run, player)
+    if run.status ~= 'done' and isAsleep(player) then pcall(function() player:forceAwake() end) end
+end
+
+----------------------------------------------------------------------------------------------
 -- wait: do nothing until the next command.
 
 local wait = {}
@@ -2160,7 +2284,7 @@ end
 
 ----------------------------------------------------------------------------------------------
 
-local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, sneak = sneak, wait = wait, explore = explore }
+local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, sneak = sneak, sleep = sleep, wait = wait, explore = explore }
 
 local function finish(run, player, now, status, reason)
     run.status = status

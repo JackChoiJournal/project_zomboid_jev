@@ -73,7 +73,7 @@ describe('PanelModel', () => {
     const m = new PanelModel();
     m.onDecision(fakeRecord({ seq: 1, time: T, from: running('fight'), choice: 'flee', probs: [0.72, 0.21, 0.05, 0.02], danger: 0.66, to: 'flee', latencyMs: 203 }));
     const s = m.snapshot();
-    expect(s.jev).toMatchObject({ choice: 'flee', danger: 0.66, probabilities: { flee: 0.72, fight: 0.21, loot: 0.05, eat: 0.02, sneak: 0 } });
+    expect(s.jev).toMatchObject({ choice: 'flee', danger: 0.66, probabilities: { flee: 0.72, fight: 0.21, loot: 0.05, eat: 0.02, sneak: 0, sleep: 0 } });
     expect(Object.keys(s.jev!.probabilities)).toEqual([...JEV_SKILLS]);
     expect(s.latencyMs).toBe(203);
     // A failed call after it keeps the last answer's bars but shows its own latency.
@@ -243,7 +243,7 @@ describe('Autopilot with a panel', () => {
     dir = await mkdtemp(path.join(tmpdir(), 'jev-m4-'));
     const logFile = path.join(dir, 'logs', 'decisions.jsonl');
     const answer: JevAnswer = {
-      choice: 'loot', confidence: 0.7, probabilities: { flee: 0.1, fight: 0.1, loot: 0.7, eat: 0.1, sneak: 0 }, danger: 0.1, model: 'jev-test', inputTokens: 100,
+      choice: 'loot', confidence: 0.7, probabilities: { flee: 0.1, fight: 0.1, loot: 0.7, eat: 0.1, sneak: 0, sleep: 0 }, danger: 0.1, model: 'jev-test', inputTokens: 100,
     };
     const lines: string[] = [];
     const seen: number[] = [];

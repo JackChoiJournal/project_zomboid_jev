@@ -100,7 +100,7 @@ describe('flee and sneak usable or not (tsk_45)', () => {
 
   it('Jev picks flee from unnoticed zombies: loot or sneak stands in', () => {
     const s = makeState(1, { zeds: [{ dist: 9 }] });
-    const a = answer({ flee: 0.5, loot: 0.3, sneak: 0.15 });
+    const a = answer({ flee: 0.5, loot: 0.3, sneak: 0.15, sleep: 0 });
     expect(decide({ current: run('wait', 30), answer: a, threshold: 0.6, unusable: unusableSkills(s) })).toEqual({
       act: true,
       skill: 'loot',
@@ -112,7 +112,7 @@ describe('flee and sneak usable or not (tsk_45)', () => {
     // on d974826 (no noticed flags): loot walked toward a zombie at 17-20 tiles, Jev picked flee, flee ended
     // after 1 s once it was past 20 tiles, loot started again: about every 8 s. With the flags, loot goes on.
     const s = makeState(1, { zeds: [{ dist: 17.3, dir: 'NW' }], skill: run('loot', 3) });
-    const a = answer({ flee: 0.4, loot: 0.35, eat: 0.1, sneak: 0.1 });
+    const a = answer({ flee: 0.4, loot: 0.35, eat: 0.1, sneak: 0.1, sleep: 0 });
     expect(decide({ current: s.skill, answer: a, threshold: 0.6, unusable: unusableSkills(s) })).toEqual({
       act: false,
       reason: 'unusable',
@@ -125,7 +125,7 @@ describe('flee and sneak usable or not (tsk_45)', () => {
 
   it('a zombie coming: flee at once, also over a running sneak', () => {
     const s = makeState(1, { zeds: [{ dist: 6, noticed: true }], skill: run('sneak', 4) });
-    const a = answer({ flee: 0.4, fight: 0.35, sneak: 0.2 });
+    const a = answer({ flee: 0.4, fight: 0.35, sneak: 0.2, sleep: 0 });
     // noticed while sneaking counts as idle, so the reason is idle; without that rule it is flee
     expect(decide({ current: s.skill, answer: a, threshold: 0.6, unusable: unusableSkills(s), noticed: true })).toEqual({
       act: true,
@@ -221,7 +221,7 @@ describe('Autopilot with unnoticed zombies (tsk_45)', () => {
     clock += 1000;
     expect(await ap.onState(makeState(3, { zeds: [{ dist: 9 }, { dist: 13 }], skill: run('sneak', 1) }))).toBe('steady');
 
-    next = answer({ flee: 0.4, fight: 0.3, sneak: 0.2 });
+    next = answer({ flee: 0.4, fight: 0.3, sneak: 0.2, sleep: 0 });
     clock += 600;
     expect(await ap.onState(makeState(4, { zeds: [{ dist: 8, noticed: true }, { dist: 13 }], skill: run('sneak', 2) }))).toBe('asked');
     expect(await sent()).toBe('flee');
