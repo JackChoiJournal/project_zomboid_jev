@@ -1,8 +1,9 @@
 # Jev 玩 Project Zomboid
 
-讓 Jev 操控 Project Zomboid（Build 42，單人）裡的角色。目前是 **M2：手動指令**：
-- Lua mod 每秒把角色狀態寫成 `state.json`，bridge 讀到後印在終端機；
-- 用 `npm run cmd -- <技能>` 手動下指令，mod 每 250 ms 讀 `action.txt`，執行 `flee`／`fight`／`loot`／`eat`／`wait`。
+讓 Jev 操控 Project Zomboid（Build 42，單人）裡的角色。目前是 **M3：接上 Jev**：
+- Lua mod 每秒把角色狀態寫成 `state.json`；
+- bridge（`npm start`）每收到一個新的 state，就問 Jev 下一個技能是 `flee`／`fight`／`loot`／`eat`，照規則寫進 `action.txt`，每次決策記在 `bridge/logs/decisions.jsonl`（第 6 節）；
+- mod 每 250 ms 讀 `action.txt`，執行技能。用 `npm run cmd -- <技能>` 手動下指令照樣可以（第 4 節）。
 
 | 目錄 | 內容 |
 | --- | --- |
@@ -25,7 +26,9 @@
 3. 在遊戲主選單點 **Mods**，啟用 **Jev Plays**。
 4. 開新遊戲時，在存檔的 mod 清單確認 **Jev Plays** 有勾選。
 
-載入存檔後，mod 每 1 秒（真實時間）覆寫一次 `Zomboid/Lua/JevPlays/state.json`，每 250 ms 讀一次 `Zomboid/Lua/JevPlays/action.txt`。遊戲的 `console.txt` 會出現 `[JevPlays] loaded`。
+載入存檔後，mod 每 1 秒（真實時間）覆寫一次 `Zomboid/mod_storage/jevplays/JevPlays/state.json`，每 250 ms 讀一次 `Zomboid/mod_storage/jevplays/JevPlays/action.txt`。遊戲的 `console.txt` 會出現 `[JevPlays] loaded`。
+
+遊戲 42.23 起，mod 的 `getFileWriter` 會寫到 `Zomboid/mod_storage/jevplays/`（`getFileReader` 先讀這裡、再讀舊的 `Zomboid/Lua/`）。bridge 看到 `Zomboid/mod_storage/` 或 `version.txt` 是 42.23 以上就用 `mod_storage/jevplays/JevPlays/`，否則用舊的 `Lua/JevPlays/`；啟動時印出的 `[bridge] watching ...` 就是它用的路徑。
 
 更新 mod 時，在 `bridge/` 跑 `npm run deploy`：它會把 `mod/JevPlays` 複製到 `ZOMBOID_DIR/mods/`，蓋掉舊的，並寫一個 `Build.lua`，裡面是 git commit。
 
@@ -37,7 +40,8 @@
 cd bridge
 npm install
 cp .env.example .env    # 填 ZOMBOID_DIR
-npm start
+npm start          # 自動模式：問 Jev（要 TYPESAFE_API_KEY）
+npm run watch      # 只印 state，不問 Jev（M1、M2 的模式）
 ```
 
 `.env` 的設定：
@@ -47,10 +51,11 @@ npm start
 | `ZOMBOID_DIR` | Zomboid 使用者資料夾。WSL 裡跑、遊戲在 Windows：`/mnt/c/Users/<你>/Zomboid`。留空就用 `~/Zomboid`。 |
 | `WATCH_POLLING` | `auto`（預設）、`true` 或 `false`。WSL 讀 `/mnt/c` 收不到檔案事件，必須輪詢。`auto` 遇到 `/mnt/` 開頭的路徑會自動輪詢。 |
 | `POLL_INTERVAL_MS` | 輪詢間隔，預設 250。 |
+| `TYPESAFE_API_KEY` | Jev 的 API key。`npm start` 一定要有；`npm run watch` 和 `npm run cmd` 不用。bridge 不會印出它。 |
 
-M1、M2 不呼叫 Jev，不需要 API key。
+自動模式的其他設定見第 6 節。
 
-找不到 `ZOMBOID_DIR` 時，bridge 會印出原因並結束（exit code 1）。讀到的 state 檔有這幾種情況會被跳過：
+找不到 `ZOMBOID_DIR`，或 `npm start` 時沒有 `TYPESAFE_API_KEY`，bridge 會印出缺什麼並結束（exit code 1）。讀到的 state 檔有這幾種情況會被跳過：
 - 空的；
 - 寫一半，或不是合法 JSON；
 - 不符合 schema；
@@ -58,7 +63,7 @@ M1、M2 不呼叫 Jev，不需要 API key。
 
 `seq` 變小代表遊戲重開了，這種 state 照樣接受。
 
-每個新的 state 印一行：
+`npm run watch` 每個新的 state 印一行（`npm start` 改印 Jev 的決策，見第 6 節）：
 
 ```
 #12 | hp  90% hun  20% thi  10% fat  30% pan  40% | @10602,9800,0 indoors | zeds 2 [3.0N 6.1NE] | food 1 drink 0 weapon Baseball Bat 70% | 13h containers 2 | skill wait/running 12s
@@ -80,7 +85,7 @@ M1、M2 不呼叫 Jev，不需要 API key。
 5. 拿起武器。預期 `weapon` 顯示武器名稱和耐久百分比。
 
 如果終端機一直沒有輸出：
-- 確認 `Zomboid/Lua/JevPlays/state.json` 有在更新；
+- 確認 `Zomboid/mod_storage/jevplays/JevPlays/state.json` 有在更新；
 - 查看 `Zomboid/console.txt` 裡有沒有 `[JevPlays]` 開頭的錯誤。
 
 ## 4. 手動下指令（M2）
@@ -128,7 +133,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 | `flee` | 讓 1–3 隻殭屍走到 10 格內 | `npm run cmd -- flee` | 角色往殭屍的反方向跑開；15 秒內出現 `[skill] flee: running -> done`（或逾時 `failed`）。|
 | `fight` | 手上或背包裡有近戰武器，殭屍在 6 格內（用 testkit 拿武器，見下一節） | `npm run cmd -- fight` | 殭屍打不到時角色先走過去，打得到才揮擊；倒地的用近戰武器打，沒有就踩。槍不會用（見上表）。殭屍倒地或離開 6 格後 `done`，最多 20 秒。|
 | `loot` | 站在有櫃子、冰箱的屋子裡，`containers` 大於 0 | `npm run cmd -- loot` | 角色走到最近的容器，把食物、飲料、武器拿進背包，`food`／`drink` 數字增加；`done` 後 `containers` 少 1。再下一次會去下一個容器。|
-| `eat` | 背包裡有食物或水瓶 | `npm run cmd -- eat` | 角色開始吃或喝，`hun` 或 `thi` 下降；動作做完後 `done`。背包空的時候立刻 `failed`。|
+| `eat` | 背包裡有現在能吃的食物（不是壞掉、冷凍、生的危險食物、要開罐器的罐頭；`food` 只算這些）或水瓶 | `npm run cmd -- eat` | 角色開始吃或喝，`hun` 或 `thi` 下降；動作做完後 `done`。背包空的時候立刻 `failed`。|
 | `wait` | 任何技能跑到一半 | `npm run cmd -- wait` | 原本的動作停下，`[skill] ... -> wait/running`。|
 
 另外測打斷：`loot` 走到一半時下 `flee`，預期角色立刻改成逃跑，終端機出現 `[skill] loot/running -> flee/running`。
@@ -144,9 +149,124 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
   - 結束和原因，例如 `skill loot failed after 30 s: timeout after 30 s`、`could not reach the container`、`nothing to eat or drink`、`error: ...`。
 - 終端機 A 的 `skill` 欄位一直是 `running`、秒數超過逾時還在加：mod 沒在更新技能。到 `console.txt` 找 `skill update failed`。
 - 下了指令，`skill` 欄位沒變：
-  - 確認 `Zomboid/Lua/JevPlays/action.txt` 有更新；
+  - 確認 `Zomboid/mod_storage/jevplays/JevPlays/action.txt` 有更新；
   - 在 `console.txt` 找 `failed to read action`，或 `left from before`（存檔載入前就寫好的指令不會執行，再下一次即可）。
 - 角色卡在原地、動作條不動：下 `npm run cmd -- wait` 會清空動作佇列。記下當時的技能和 `console.txt` 的最後幾行 `[JevPlays]`。
+
+## 6. 自動模式（M3）
+
+`npm start` 就是自動模式。每收到一個新的 state（mod 每秒寫一次）：
+
+1. 用 zod 驗證，`seq` 沒變或壞掉就跳過；
+2. 把 state 轉成幾行英文描述（`src/describe.ts`），例如：
+   ```
+   Health: 30% (injured, not bitten).
+   Zombies: 14 zombies within 20 tiles. Nearest: 2.1 tiles north, 2.8 tiles north-east, ... 2 zombies within 3 tiles.
+   Weapon: Baseball Bat in hand, condition 15% (almost broken).
+   Hunger low (10%), thirst low (10%), tiredness 20%, panic 80%.
+   Carrying 1 food item and 1 drink.
+   Outdoors, 14:00. 3 unsearched containers nearby.
+   Current skill: fight, running for 6 s.
+   ```
+3. 呼叫 Jev（`@typesafe-ai/sdk`，`jev-latest`），一次問兩個問題：
+   - `skill`（Choice）：下一個技能是 `flee`、`fight`、`loot`、`eat`；
+   - `danger`（Noul）：角色是不是處於立即危險。**只記錄**，給 M4 面板用，不影響決策；
+4. 決定要不要下新指令（`src/decide.ts`）：
+   - 目前技能 `done` 或 `failed` → 採用 Jev 的選擇（同一個技能也會重下一次）；
+   - 例外：目前技能一開始就 `failed`（2 秒內，例如背包沒有能吃的東西、沒有武器），Jev 又選同一個 → 改下 Jev 機率第二高的技能，不然角色會一直原地失敗；
+   - 目前是 `wait`（mod 一開始就是 `wait`，它不會自己結束）→ 當作閒著，採用 Jev 的選擇；
+   - Jev 選 `flee` → 一律立刻執行；
+   - 目前技能還在跑 → 只有 Jev 選了**不同**的技能、而且 confidence ≥ `SWITCH_CONFIDENCE`（預設 0.6）才換；
+5. 要換就寫 `action.txt`（先寫 tmp 再 rename，`seq` 接著現有的加 1），多帶 `confidence=` 和 `source=jev`；
+6. 每次 Jev 回答（或失敗）都在 `bridge/logs/decisions.jsonl` 加一行，終端機也印一行。
+
+fight 只管打，不會自己改成逃跑：殭屍多、血少、武器快壞時，要不要逃由 Jev 看描述自己選。
+
+Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那個技能的機率（例如 loot 機率 0.47、confidence 0.29）。換技能的門檻照計畫用 `confidence`。
+
+終端機每個決策一行：
+
+```
+[jev] #812 hp 30% zeds 14 (2.1) Baseball Bat 15% | flee .89 fight .05 loot .04 eat .02 | danger .66 | 203 ms | fight/running -> flee (flee) seq 1765467000456
+[jev] #813 hp 30% zeds 14 (2.4) Baseball Bat 15% | flee .91 fight .04 loot .03 eat .02 | danger .70 | 188 ms | flee/running kept (same)
+```
+
+最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）、`failed-at-once`（Jev 選的技能剛剛立刻失敗，改下第二名）。
+
+`decisions.jsonl` 每行一個 JSON：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `time` | ISO 時間 |
+| `kind` | `decision`（Jev 有回答）、`error`（逾時或失敗）、`fallback`（連續失敗，寫了 `wait`） |
+| `state` | 摘要：`seq`、`health`、`bitten`、`hunger`、`thirst`、`zombies`（20 格內）、`nearest`（最近距離）、`weapon`、`weaponCondition`、`meleeWeapons`（背包裡其他近戰武器）、`food`、`drinks`、`containers`、`skill`（`名稱/狀態`） |
+| `description` | 送給 Jev 的描述全文 |
+| `jev` | `choice`、`confidence`、`probabilities`（四個技能）、`danger`、`model`、`inputTokens`；失敗時是 `null` |
+| `error` | 失敗原因，成功時是 `null` |
+| `decision` | `{ act, skill, reason }`，失敗時是 `null` |
+| `action` | 寫進 `action.txt` 的 `{ seq, skill }`；沒寫是 `null` |
+| `latencyMs` | Jev 的延遲 |
+| `failuresInARow` | 目前連續失敗幾次 |
+
+### 什麼時候不問 Jev
+
+- **同時只有一個請求**，而且兩次請求至少隔 500 ms（每秒最多 2 次）。
+- **bridge 剛啟動時檔案裡已經有的 state 不問**：它可能是幾小時前留下的。等遊戲寫出下一個。
+- **state.json 超過 5 秒沒變**（遊戲暫停、在主選單或關掉了）：不問，終端機說一次 `state.json has not changed for 5 s`。state 又開始變就繼續。
+- **scenario 在跑**（state 的 `scenarioRunning`）：scenario 自己控制角色，不問。
+- **有人手動下了技能**（`npm run cmd -- <技能>`）：之後 `MANUAL_HOLD_SEC`（預設 30）秒不問，讓手動的技能跑完。bridge 看 `action.txt` 裡的 `seq` 是不是它自己寫的來判斷。
+- **剛下了新指令**：等 state 顯示 mod 已經換成那個技能（最多 2.5 秒），才再問。
+
+### 出錯時
+
+- Jev 2 秒內沒回答，或回錯誤 → 不寫新指令，角色繼續目前的技能；`decisions.jsonl` 記一行 `error`。
+- 連續失敗 5 次 → 寫一次 `wait`（`source=jev-fallback`），記一行 `fallback`。之後繼續問，成功一次就歸零。
+- SDK 的自動重試關掉了：重試會超過 2 秒，下一個 state 本來就會再問。
+
+### 設定（`bridge/.env`）
+
+| 名稱 | 預設 | 說明 |
+| --- | --- | --- |
+| `JEV_MODEL` | `jev-latest` | Jev 模型 |
+| `SWITCH_CONFIDENCE` | `0.6` | 技能還在跑時，換技能要的最低 confidence |
+| `JEV_TIMEOUT_MS` | `2000` | 一次請求最多等多久 |
+| `JEV_MIN_INTERVAL_MS` | `500` | 兩次請求最少隔多久（不能小於 500） |
+| `JEV_MAX_FAILURES` | `5` | 連續失敗幾次寫 `wait` |
+| `STATE_STALE_MS` | `5000` | state 多久沒變就停止問 |
+| `MANUAL_HOLD_SEC` | `30` | 手動下技能後幾秒不問 Jev |
+| `DECISIONS_LOG` | `logs/decisions.jsonl` | 決策紀錄的位置（相對於 `bridge/`） |
+
+### 手動指令和自動模式一起用
+
+- 除錯時想完全自己來：跑 `npm run watch`，不會問 Jev。
+- 自動模式下也能手動下技能，Jev 會讓出 30 秒；`scenario` 跑的時候 Jev 也會讓出。`testkit`、`revive`、`clearzombies`、`horde` 不是技能，Jev 不會因此讓出。
+
+### 檢查 Jev 的 API
+
+```bash
+cd bridge
+npm run smoke     # 用 3 個固定情境各問一次真的 Jev（3 次呼叫），印出選擇、機率和延遲
+```
+
+## 7. 驗收 M3（遊戲內）
+
+驗收標準（計畫文件 M3）：角色在 Muldraugh 自動存活 30 分鐘遊戲內時間以上，或至少死得有道理。另外（Jack 的 M3 需求）：附近殭屍很多時，Jev 自己選逃跑。
+
+準備：
+1. 在 `bridge/` 跑 `npm run deploy`，然後**整個關掉遊戲再開**，確認 `console.txt` 有 `[JevPlays] loaded build <commit>`。
+2. 用測試存檔（例如新開的 Muldraugh 遊戲），遊戲速度 1 倍，不要碰鍵盤。
+3. bridge 用 `npm start` 跑。
+
+情境 A，自動玩：載入後什麼都不做，讓它自己玩 30 分鐘遊戲內時間（1 倍速大約真實 1 小時以內，看沙盒設定）。
+
+情境 B，殭屍很多：
+```bash
+npm run cmd -- testkit melee
+npm run cmd -- horde 15
+```
+預期：殭屍走近後，決策行出現 `-> flee`；殭屍少（例如 `horde 1`）時多半選 `fight`。
+
+結果看 `bridge/logs/decisions.jsonl` 和 `console.txt`。
 
 ## 測試用：把武器放進背包（testkit）
 
@@ -167,9 +287,21 @@ npm run cmd -- testkit all     # 或 gun、emptygun、melee、clear
 | `all` | 上面全部 |
 | `clear` | 拿走 testkit 加過的東西，手上拿著的也會拿走 |
 
-- 指令寫進 `Zomboid/Lua/JevPlays/testkit.txt`（寫法跟 `action.txt` 一樣：`seq` 加 1、先寫 tmp 再 rename）。存檔載入前就在的 `testkit.txt` 不會執行。
+- 指令寫進 `Zomboid/mod_storage/jevplays/JevPlays/testkit.txt`（寫法跟 `action.txt` 一樣：`seq` 加 1、先寫 tmp 再 rename）。存檔載入前就在的 `testkit.txt` 不會執行。
 - testkit 加的每樣東西都在 modData 做記號（`JevPlaysTestkit`），`clear` 只拿走有記號的，不碰你自己的東西。子彈盒拆開後變成的散裝子彈沒有記號，`clear` 不會拿走。
 - 結果在 `console.txt` 印一行 `[JevPlays] testkit: …`，例如 `[JevPlays] testkit: gun added M9 Pistol (16 rounds), Box of 9x19mm Rounds`；bridge 終端機也印同一行。
+
+### 生一群殭屍（horde，M3）
+
+```bash
+npm run cmd -- horde        # 12 隻
+npm run cmd -- horde 20     # 1 到 40 隻
+```
+
+- 在角色面前的半圓（180 度）上，6 到 12 格外的空格生成，背後留著退路；格子被擋住就往外一格試。
+- 每隻都設成已經發現角色、往角色走過來（`spotted`、`pathToCharacter`）。
+- 不會開 god mode，也不會跑任何技能：角色怎麼反應由自動模式的 Jev 決定。
+- 結果印 `[JevPlays] testkit: horde spawned 15 of 15 zombies 6-12 tiles off`，畫面上方的橫幅也會顯示。用 `npm run cmd -- clearzombies 20` 清掉。
 
 ## 測試用：一個指令跑一個技能情境（scenario）
 
@@ -212,13 +344,13 @@ npm run cmd -- scenario flee 5    # 同一個情境連跑 5 次（1 到 20），
 | `idle` | | 沒有 | 下 `wait`，跑 10 秒：沒自己結束、角色移動不到 0.5 格、沒排任何動作 |
 | `all` | | | 依序跑上面全部，最後印 `scenario all: <PASS 數>/<跑的數> PASS` |
 
-- 指令寫進 `Zomboid/Lua/JevPlays/scenario.txt`（寫法跟 `testkit.txt` 一樣）。存檔載入前就在的 `scenario.txt` 不會執行。新的 scenario 會停掉正在跑的。
+- 指令寫進 `Zomboid/mod_storage/jevplays/JevPlays/scenario.txt`（寫法跟 `testkit.txt` 一樣）。存檔載入前就在的 `scenario.txt` 不會執行。新的 scenario 會停掉正在跑的。
 - 「打中」看遊戲的 `OnWeaponHitCharacter` 事件打到哪隻有記號的殭屍；「踩」看 fight 有沒有踩（`stomps`）。倒地的殭屍幾秒後會自己站起來，這時 fight 照站著的打，結果會寫在原因裡。
 
 ## 開發
 
 ```bash
 cd bridge
-npm test          # vitest：bridge + 用 fengari 跑 mod 的 Lua（Json、Action、Skills、Main）
+npm test          # vitest：bridge + 用 fengari 跑 mod 的 Lua（Json、Action、Skills、Main）；Jev 用假的 client，不打 API
 npm run typecheck
 ```

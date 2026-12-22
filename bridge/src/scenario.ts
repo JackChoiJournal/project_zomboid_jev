@@ -1,6 +1,6 @@
 // TEST ONLY: set up a situation in the game and run a skill on it.
 //   npm run cmd -- scenario <name|all> [times]
-// Writes Zomboid/Lua/JevPlays/scenario.txt; the mod's Scenario.lua reads it, spawns marked
+// Writes <dataDir>/scenario.txt (config.ts: mod_storage/jevplays/JevPlays from game 42.23, Lua/JevPlays before); the mod's Scenario.lua reads it, spawns marked
 // zombies, puts testkit weapons, food or a crate in place, runs the skill and prints
 // "[JevPlays] scenario <name>: PASS/FAIL (...)". This is not a skill: it is kept out of SKILLS
 // (action.ts), so it never reaches the list Jev picks skills from.

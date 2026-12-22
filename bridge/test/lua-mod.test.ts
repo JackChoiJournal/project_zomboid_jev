@@ -3590,3 +3590,88 @@ describe('flee picks a way out it can walk to and go on from (tsk_27)', () => {
     expect(Math.hypot(out.second.x - out.first.x, out.second.y - out.first.y)).toBeGreaterThan(3);
   });
 });
+
+describe('M3: state for Jev and the horde kit (tsk_34)', () => {
+  it('state.json counts melee weapons besides the one in hand, and says whether a scenario runs', () => {
+    const out = runLua(`
+      local broken = BAT()
+      function broken:isBroken() return true end
+      INV = { BAT(), BAT(), broken, GUN(), KNIFE }   -- KNIFE is the one in hand
+      local getInv = PLAYER.getInventory
+      function PLAYER:getInventory()
+        local inv = getInv(self)
+        inv.getItems = function() return LIST(INV) end
+        return inv
+      end
+      CharacterStat = { HUNGER = {}, THIRST = {} }
+      ${LOOP_FOR_KIT}
+      STEP(1000)
+      local inv = string.match(STATE, '"inventory":(%b{})')
+      local running = string.match(STATE, '"scenarioRunning":(%a+)')
+      return { inv = inv, running = running }
+    `) as { inv: string; running: string };
+    expect(JSON.parse(out.inv)).toMatchObject({ weapon: 'Knife', meleeWeapons: 2 });
+    expect(out.running).toBe('false');
+  });
+
+  it('parses count for horde: 1 to 40', () => {
+    const out = runLua(`
+      local TestKit = require('JevPlays/TestKit')
+      local a = TestKit.parse('seq=9\\ncount=15\\nkit=horde\\n', nil)
+      local b = TestKit.parse('seq=9\\nkit=horde\\n', nil)
+      local _, big = TestKit.parse('seq=9\\ncount=41\\nkit=horde\\n', nil)
+      local _, zero = TestKit.parse('seq=9\\ncount=0\\nkit=horde\\n', nil)
+      return { a = a, b = b, big = big, zero = zero }
+    `);
+    expect(out).toEqual({ a: { seq: 9, kit: 'horde', count: 15 }, b: { seq: 9, kit: 'horde' }, big: 'incomplete', zero: 'incomplete' });
+  });
+
+  it('horde spawns 6-12 tiles off over the half circle in front, passes over blocked squares, and sets each on the player', () => {
+    const out = runLua(`
+      local TestKit = require('JevPlays/TestKit')
+      PLAYER.fwd = { x = 0, y = -1 }   -- facing north
+      SPAWNED = {}
+      function addZombiesInOutfit(x, y)
+        local z = ZOMBIE(x + 0.5, y + 0.5)
+        z.md = {}
+        function z:getModData() return self.md end
+        function z:spotted(p, b) self.spottedBy = p end
+        function z:pathToCharacter(p) self.chasing = p end
+        SPAWNED[#SPAWNED + 1] = z
+        return LIST({ z })
+      end
+      -- A wall 6 tiles north: that square is blocked, so the zombie there goes one farther.
+      local cell = getCell()
+      getCell = function()
+        return { getZombieList = cell.getZombieList, getGridSquare = function(_, x, y)
+          local s = SQUARE(x, y)
+          if x == 100 and y == 94 then function s:isFree() return false end end
+          return s
+        end }
+      end
+      local line = TestKit.run(PLAYER, 'horde', nil, 9)
+      local dists, front, set = {}, true, true
+      for _, z in ipairs(SPAWNED) do
+        local dx, dy = z.x - PLAYER.x, z.y - PLAYER.y
+        dists[#dists + 1] = math.floor(math.sqrt(dx * dx + dy * dy) + 0.5)
+        if dy > 0.6 then front = false end
+        if z.spottedBy ~= PLAYER or z.chasing ~= PLAYER or z.md.JevPlaysTestkit ~= 'horde' then set = false end
+      end
+      local wall = false
+      for _, z in ipairs(SPAWNED) do if z.x == 100.5 and z.y == 94.5 then wall = true end end
+      return { line = line, n = #SPAWNED, dists = dists, front = front, set = set, onWall = wall,
+        banner = TestKit.bannerLine('horde', line) ~= nil }
+    `) as { line: string; n: number; dists: number[]; front: boolean; set: boolean; onWall: boolean; banner: boolean };
+    expect(out.line).toBe('horde spawned 9 of 9 zombies 6-12 tiles off');
+    expect(out.n).toBe(9);
+    for (const d of out.dists) {
+      expect(d).toBeGreaterThanOrEqual(5);
+      expect(d).toBeLessThanOrEqual(13);
+    }
+    expect(new Set(out.dists).size).toBeGreaterThan(2); // spread over distances, not one ring
+    expect(out.front).toBe(true);
+    expect(out.set).toBe(true);
+    expect(out.onWall).toBe(false);
+    expect(out.banner).toBe(true);
+  });
+});

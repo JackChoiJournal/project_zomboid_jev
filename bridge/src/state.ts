@@ -31,6 +31,8 @@ export const StateSchema = z.object({
     drinks: z.number().int().nonnegative(),
     weapon: z.string().nullish(),
     weaponCondition: unit.nullish(),
+    // M3: melee weapons in the inventory other than the one in hand (fight equips the best).
+    meleeWeapons: z.number().int().nonnegative().nullish(),
   }),
   world: z.object({
     hour: z.number().int().min(0).max(23),
@@ -41,6 +43,8 @@ export const StateSchema = z.object({
   testkit: z.object({ seq: z.number().int().positive(), result: z.string() }).nullish(),
   // TEST ONLY: the result lines of the last `npm run cmd -- scenario` since the game loaded.
   scenario: z.object({ seq: z.number().int().positive(), lines: z.array(z.string()) }).nullish(),
+  // TEST ONLY (M3): a scenario is running, so the autopilot stays out of its way.
+  scenarioRunning: z.boolean().nullish(),
   skill: z.object({
     name: z.enum(['flee', 'fight', 'loot', 'eat', 'wait', 'travel']),
     status: z.enum(['running', 'done', 'failed']),
