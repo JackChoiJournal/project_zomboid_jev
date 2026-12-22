@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,8 @@ import { DEFAULT_SETTINGS, type AutopilotSettings } from './autopilot.js';
 
 export interface Config {
   zomboidDir: string;
+  /** The folder the mod's files live in: mod_storage/jevplays/JevPlays from game 42.23, Lua/JevPlays before. */
+  dataDir: string;
   stateFile: string;
   actionFile: string;
   /** TEST ONLY: where `npm run cmd -- testkit <kit>` writes (testkit.ts). */
@@ -25,7 +27,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError(
       [
         `Zomboid folder not found: ${zomboidDir}`,
-        'Set ZOMBOID_DIR in bridge/.env to the folder that holds Lua/, mods/ and Saves/.',
+        'Set ZOMBOID_DIR in bridge/.env to the folder that holds mods/, Saves/ and console.txt.',
         'On Windows it is C:\\Users\\<you>\\Zomboid; from WSL use /mnt/c/Users/<you>/Zomboid.',
         'The game creates it the first time it runs.',
       ].join('\n'),
@@ -44,15 +46,41 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError(`POLL_INTERVAL_MS must be a number >= 50, got "${env.POLL_INTERVAL_MS}"`);
   }
 
+  const dataDir = modDataDir(zomboidDir);
   return {
     zomboidDir,
-    stateFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'state.json'),
-    actionFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'action.txt'),
-    testkitFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'testkit.txt'),
-    scenarioFile: path.join(zomboidDir, 'Lua', 'JevPlays', 'scenario.txt'),
+    dataDir,
+    stateFile: path.join(dataDir, 'state.json'),
+    actionFile: path.join(dataDir, 'action.txt'),
+    testkitFile: path.join(dataDir, 'testkit.txt'),
+    scenarioFile: path.join(dataDir, 'scenario.txt'),
     usePolling,
     pollIntervalMs,
   };
+}
+
+/**
+ * Game 42.23 sends the mod's getFileWriter("JevPlays/x") to Zomboid/mod_storage/jevplays/JevPlays/x
+ * (lower-case mod id) and its getFileReader looks there first, then in the old Zomboid/Lua/ folder.
+ * So from 42.23 on every file goes in mod_storage; older games keep using Lua/.
+ */
+export function modDataDir(zomboidDir: string): string {
+  const modStorage = path.join(zomboidDir, 'mod_storage', 'jevplays', 'JevPlays');
+  const legacy = path.join(zomboidDir, 'Lua', 'JevPlays');
+  if (existsSync(path.join(zomboidDir, 'mod_storage'))) return modStorage;
+  const version = gameVersion(zomboidDir);
+  if (version && (version.major > 42 || (version.major === 42 && version.minor >= 23))) return modStorage;
+  return legacy;
+}
+
+/** The game version from Zomboid/version.txt ("42.23.0 bda9fe80f6"), or null if it cannot be read. */
+export function gameVersion(zomboidDir: string): { major: number; minor: number } | null {
+  try {
+    const m = /^(\d+)\.(\d+)/.exec(readFileSync(path.join(zomboidDir, 'version.txt'), 'utf8').trim());
+    return m ? { major: Number(m[1]), minor: Number(m[2]) } : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface AutopilotConfig {

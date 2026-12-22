@@ -26,7 +26,9 @@
 3. 在遊戲主選單點 **Mods**，啟用 **Jev Plays**。
 4. 開新遊戲時，在存檔的 mod 清單確認 **Jev Plays** 有勾選。
 
-載入存檔後，mod 每 1 秒（真實時間）覆寫一次 `Zomboid/Lua/JevPlays/state.json`，每 250 ms 讀一次 `Zomboid/Lua/JevPlays/action.txt`。遊戲的 `console.txt` 會出現 `[JevPlays] loaded`。
+載入存檔後，mod 每 1 秒（真實時間）覆寫一次 `Zomboid/mod_storage/jevplays/JevPlays/state.json`，每 250 ms 讀一次 `Zomboid/mod_storage/jevplays/JevPlays/action.txt`。遊戲的 `console.txt` 會出現 `[JevPlays] loaded`。
+
+遊戲 42.23 起，mod 的 `getFileWriter` 會寫到 `Zomboid/mod_storage/jevplays/`（`getFileReader` 先讀這裡、再讀舊的 `Zomboid/Lua/`）。bridge 看到 `Zomboid/mod_storage/` 或 `version.txt` 是 42.23 以上就用 `mod_storage/jevplays/JevPlays/`，否則用舊的 `Lua/JevPlays/`；啟動時印出的 `[bridge] watching ...` 就是它用的路徑。
 
 更新 mod 時，在 `bridge/` 跑 `npm run deploy`：它會把 `mod/JevPlays` 複製到 `ZOMBOID_DIR/mods/`，蓋掉舊的，並寫一個 `Build.lua`，裡面是 git commit。
 
@@ -83,7 +85,7 @@ npm run watch      # 只印 state，不問 Jev（M1、M2 的模式）
 5. 拿起武器。預期 `weapon` 顯示武器名稱和耐久百分比。
 
 如果終端機一直沒有輸出：
-- 確認 `Zomboid/Lua/JevPlays/state.json` 有在更新；
+- 確認 `Zomboid/mod_storage/jevplays/JevPlays/state.json` 有在更新；
 - 查看 `Zomboid/console.txt` 裡有沒有 `[JevPlays]` 開頭的錯誤。
 
 ## 4. 手動下指令（M2）
@@ -147,7 +149,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
   - 結束和原因，例如 `skill loot failed after 30 s: timeout after 30 s`、`could not reach the container`、`nothing to eat or drink`、`error: ...`。
 - 終端機 A 的 `skill` 欄位一直是 `running`、秒數超過逾時還在加：mod 沒在更新技能。到 `console.txt` 找 `skill update failed`。
 - 下了指令，`skill` 欄位沒變：
-  - 確認 `Zomboid/Lua/JevPlays/action.txt` 有更新；
+  - 確認 `Zomboid/mod_storage/jevplays/JevPlays/action.txt` 有更新；
   - 在 `console.txt` 找 `failed to read action`，或 `left from before`（存檔載入前就寫好的指令不會執行，再下一次即可）。
 - 角色卡在原地、動作條不動：下 `npm run cmd -- wait` 會清空動作佇列。記下當時的技能和 `console.txt` 的最後幾行 `[JevPlays]`。
 
@@ -284,7 +286,7 @@ npm run cmd -- testkit all     # 或 gun、emptygun、melee、clear
 | `all` | 上面全部 |
 | `clear` | 拿走 testkit 加過的東西，手上拿著的也會拿走 |
 
-- 指令寫進 `Zomboid/Lua/JevPlays/testkit.txt`（寫法跟 `action.txt` 一樣：`seq` 加 1、先寫 tmp 再 rename）。存檔載入前就在的 `testkit.txt` 不會執行。
+- 指令寫進 `Zomboid/mod_storage/jevplays/JevPlays/testkit.txt`（寫法跟 `action.txt` 一樣：`seq` 加 1、先寫 tmp 再 rename）。存檔載入前就在的 `testkit.txt` 不會執行。
 - testkit 加的每樣東西都在 modData 做記號（`JevPlaysTestkit`），`clear` 只拿走有記號的，不碰你自己的東西。子彈盒拆開後變成的散裝子彈沒有記號，`clear` 不會拿走。
 - 結果在 `console.txt` 印一行 `[JevPlays] testkit: …`，例如 `[JevPlays] testkit: gun added M9 Pistol (16 rounds), Box of 9x19mm Rounds`；bridge 終端機也印同一行。
 
@@ -341,7 +343,7 @@ npm run cmd -- scenario flee 5    # 同一個情境連跑 5 次（1 到 20），
 | `idle` | | 沒有 | 下 `wait`，跑 10 秒：沒自己結束、角色移動不到 0.5 格、沒排任何動作 |
 | `all` | | | 依序跑上面全部，最後印 `scenario all: <PASS 數>/<跑的數> PASS` |
 
-- 指令寫進 `Zomboid/Lua/JevPlays/scenario.txt`（寫法跟 `testkit.txt` 一樣）。存檔載入前就在的 `scenario.txt` 不會執行。新的 scenario 會停掉正在跑的。
+- 指令寫進 `Zomboid/mod_storage/jevplays/JevPlays/scenario.txt`（寫法跟 `testkit.txt` 一樣）。存檔載入前就在的 `scenario.txt` 不會執行。新的 scenario 會停掉正在跑的。
 - 「打中」看遊戲的 `OnWeaponHitCharacter` 事件打到哪隻有記號的殭屍；「踩」看 fight 有沒有踩（`stomps`）。倒地的殭屍幾秒後會自己站起來，這時 fight 照站著的打，結果會寫在原因裡。
 
 ## 開發

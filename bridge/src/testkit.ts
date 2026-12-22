@@ -5,7 +5,7 @@
 //   npm run cmd -- clearzombies [n]    clear zombies within n tiles (10 when left out, 1-MAX_RANGE)
 // and set up the M3 crowd check (tsk_34):
 //   npm run cmd -- horde [n]           spawn n zombies (12 when left out, 1-MAX_HORDE) 6-12 tiles off
-// Writes Zomboid/Lua/JevPlays/testkit.txt; the mod's TestKit.lua reads it. This is not a skill:
+// Writes <dataDir>/testkit.txt (config.ts: mod_storage/jevplays/JevPlays from game 42.23, Lua/JevPlays before); the mod's TestKit.lua reads it. This is not a skill:
 // it is kept out of SKILLS (action.ts), so it never reaches the list Jev picks skills from.
 import { readFile } from 'node:fs/promises';
 import { writeFileAtomic } from './action.js';
