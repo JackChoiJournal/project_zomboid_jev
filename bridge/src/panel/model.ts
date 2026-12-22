@@ -38,6 +38,10 @@ export interface PanelSnapshot {
   /** M6 (Claude's long-term goal and why). Always null until then; the page keeps the space empty. */
   goal: { goal: string; why: string } | null;
   skill: GameState['skill'] | null;
+  /** When the latest game state arrived; null until the game has sent one (the page then says it is waiting). */
+  stateAt: string | null;
+  /** In-game hour and whether it is night, so the page can say why the game screen is dark. */
+  world: { hour: number; isNight: boolean } | null;
   status: { health: number; hunger: number; thirst: number; zombies: number; nearest: number | null } | null;
   /** Jev's latest answer that came back. */
   jev: {
@@ -88,6 +92,8 @@ export class PanelModel {
       model: opts.model ?? null,
       goal: null,
       skill: null,
+      stateAt: null,
+      world: null,
       status: null,
       jev: null,
       latencyMs: null,
@@ -104,6 +110,8 @@ export class PanelModel {
   /** A new state from the watcher: skill, seconds and the status card. */
   onState(s: GameState): void {
     this.snap.skill = { ...s.skill };
+    this.snap.stateAt = new Date(this.now()).toISOString();
+    this.snap.world = { hour: s.world.hour, isNight: s.world.isNight };
     this.snap.status = {
       health: s.player.health,
       hunger: s.player.hunger,

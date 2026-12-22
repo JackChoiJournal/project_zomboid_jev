@@ -30,6 +30,10 @@
   .mono { font-variant-numeric: tabular-nums; }
   #conn { font-size: 15px; float: right; }
   #conn.off { color: #ff8a80; }
+  /* Opened in a normal browser (not OBS) the transparent page would show white behind the cards. */
+  html.browser, html.browser body { background: #15181d; }
+  #game { font-size: 17px; font-weight: 600; margin-top: 4px; }
+  #game.wait { color: #ffd166; }
   #goal:empty { display: none; }
 
   .bar { display: grid; grid-template-columns: 92px 1fr 64px; align-items: center; gap: 10px; margin: 6px 0; }
@@ -67,6 +71,7 @@
     <span id="conn" class="off">連線中…</span>
     <div class="label">目前技能</div>
     <div class="row"><span class="big" id="skill-name">—</span><span class="muted mono" id="skill-time"></span></div>
+    <div id="game" class="wait">等遊戲中…（遊戲還沒送出資料）</div>
   </div>
 
   <div class="card" id="probs">
@@ -107,6 +112,9 @@
   const NAMES = { flee: '逃跑', fight: '戰鬥', loot: '搜刮', eat: '吃喝', wait: '待機', travel: '移動' };
   const STATUS = { running: '執行中', done: '完成', failed: '失敗' };
   const $ = (id) => document.getElementById(id);
+  if (!window.obsstudio) document.documentElement.classList.add('browser');
+  const STALE_MS = 5000;
+  let last = null;
   const pct = (v) => (v == null ? '—' : Math.round(v * 100) + '%');
   const p2 = (v) => (v == null ? '—' : v.toFixed(2));
 
@@ -117,7 +125,24 @@
   function skillText(s) { const [n, st] = s.split('/'); return (NAMES[n] || n) + (st && st !== 'running' ? '·' + (STATUS[st] || st) : ''); }
   function esc(t) { return String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
+  // The game line: waiting for the game, game paused or closed, or the in-game time (night is dark on screen).
+  function renderGame() {
+    const el = $('game');
+    if (!last) { el.textContent = '等面板資料中…'; el.className = 'wait'; return; }
+    if (!last.stateAt) { el.textContent = '等遊戲中…（遊戲還沒送出資料）'; el.className = 'wait'; return; }
+    const age = Date.now() - new Date(last.stateAt).getTime();
+    if (age > STALE_MS) {
+      el.textContent = `遊戲暫停或已關閉（${Math.round(age / 1000)} 秒沒有新資料）`; el.className = 'wait'; return;
+    }
+    const w = last.world;
+    el.textContent = w ? `遊戲內 ${String(w.hour).padStart(2, '0')} 點${w.isNight ? '・晚上（畫面本來就暗）' : ''}` : '遊戲連線中';
+    el.className = 'muted';
+  }
+  setInterval(renderGame, 1000);
+
   function render(d) {
+    last = d;
+    renderGame();
     $('goal').innerHTML = d.goal ? `<div class="label">長期目標</div><div>${esc(d.goal.goal)}</div><div class="muted">${esc(d.goal.why)}</div>` : '';
 
     if (d.skill) {
