@@ -3952,6 +3952,72 @@ describe('hungry or thirsty: loot goes for food first, eat drinks from clean wat
     `);
     expect(out).toEqual({ status: 'failed', reason: 'could not reach the water source', water: 'nil' });
   });
+
+  it('tsk_47: loot that cannot reach a container goes on to the next nearest in the same run, and the count drops', () => {
+    const out = runLua(`
+      ${WORLD}
+      NEEDS.hunger = 0.1
+      CONTAINERS['103,100'] = {}
+      CONTAINERS['106,100'] = {}
+      local before = State.build(PLAYER, {}).world.unlootedContainersNearby
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      local first = run.target.square.x
+      FINISH_QUEUE()                    -- no path: the walk left the queue with the player where it was
+      Skills.update(run, PLAYER, 300)
+      local w = State.build(PLAYER, {}).world
+      return { before = before, first = first, status = run.status, second = run.target and run.target.square.x,
+        walking = QUEUE()[1] and QUEUE()[1].__class, count = w.unlootedContainersNearby, nearest = w.nearestContainerTiles,
+        logged = LOG[#LOG] }
+    `);
+    expect(out).toEqual({ before: 2, first: 103, status: 'running', second: 106, walking: 'ISWalkToTimedAction', count: 1, nearest: 6,
+      logged: '[JevPlays] loot: could not reach the container; trying the next one' });
+  });
+
+  it('tsk_47: loot gives up after REACH_RETRIES containers it could not reach', () => {
+    const out = runLua(`
+      ${WORLD}
+      NEEDS.hunger = 0.1
+      for x = 102, 107 do CONTAINERS[x .. ',100'] = {} end
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      local t = 0
+      while run.status == 'running' and t < 20000 do
+        FINISH_QUEUE(); t = t + 250; Skills.update(run, PLAYER, t)
+      end
+      return { status = run.status, reason = run.reason, retries = Skills.REACH_RETRIES,
+        left = State.build(PLAYER, {}).world.unlootedContainersNearby }
+    `);
+    expect(out).toEqual({ status: 'failed', reason: 'could not reach the container (4 tried)', retries: 3, left: 2 });
+  });
+
+  it('tsk_47: with the last container unreachable loot fails naming both', () => {
+    const out = runLua(`
+      ${WORLD}
+      NEEDS.hunger = 0.1
+      CONTAINERS['103,100'] = {}
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      FINISH_QUEUE(); Skills.update(run, PLAYER, 250)
+      return { status = run.status, reason = run.reason }
+    `);
+    expect(out).toEqual({ status: 'failed', reason: 'could not reach the container; no reachable container within 40 tiles' });
+  });
+
+  it('tsk_47: eat that cannot reach a water source walks to the next one and is not counted again', () => {
+    const out = runLua(`
+      ${WORLD}
+      WATER['104,100'] = {}
+      WATER['109,100'] = {}
+      local walks = {}
+      luautils.walkAdjObject = function(_, obj) walks[#walks + 1] = obj.square.x; return true end
+      ISTakeWaterAction = { new = function() return { isStarted = function() return false end } end }
+      NEEDS.hunger, NEEDS.thirst = 0.1, 0.3
+      local run = Skills.start('eat', PLAYER, 0, 1)
+      FINISH_QUEUE()
+      Skills.update(run, PLAYER, 400)
+      return { status = run.status, walks = walks, water = State.build(PLAYER, {}).world.waterSourceTiles,
+        grown = run.timeoutMs == 400 + Skills.eatWaterTimeoutMs(8.5) }
+    `);
+    expect(out).toEqual({ status: 'running', walks: [104, 109], water: 9, grown: true });
+  });
 });
 
 describe('explore walks one leg toward the heading the bridge sent (tsk_46)', () => {

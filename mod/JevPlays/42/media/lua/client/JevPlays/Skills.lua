@@ -81,6 +81,10 @@ local FIGHT_SHOVES_EACH = 2
 local FIGHT_SHOVE_GAP_MS = 1500
 local FIGHT_SHOVE_RESET = 1.5
 local LOOT_MAX_CANDIDATES = 5
+-- tsk_47: a container or water source the walk could not reach (the game's path finding gives up,
+-- often at once: behind a locked door, a fence, a wall) is remembered as unreachable, and loot or eat
+-- goes on to the next nearest one in the same run, up to REACH_RETRIES times, instead of failing.
+Skills.REACH_RETRIES = 3
 -- loot's timeout: TIMEOUT_MS.loot for a container near by; for one farther off, LOOT_TIMEOUT_BASE_MS
 -- plus LOOT_TIMEOUT_PER_TILE_MS per tile of straight-line distance, at most LOOT_TIMEOUT_MAX_MS
 -- (40 tiles -> 75 s; 100 tiles, when hungry or thirsty, -> 165 s).
@@ -1762,14 +1766,32 @@ local function takeItems(run, player)
     return #run.transfers
 end
 
-function loot.update(run, player)
+--- tsk_47: the walk ended away from the target: remember it as unreachable and start on the next
+-- one, the elapsed time added to the new timeout. Returns what update should return.
+local function retryNext(run, player, now, what, start)
+    run.retries = (run.retries or 0) + 1
+    if run.retries > Skills.REACH_RETRIES then
+        return 'failed', 'could not reach the ' .. what .. ' (' .. run.retries .. ' tried)'
+    end
+    local elapsed = (now or run.startMs) - run.startMs
+    log(string.format('%s: could not reach the %s; trying the next one', run.name, what))
+    local status, why = start(run, player)
+    if status then return status, why end
+    run.timeoutMs = elapsed + (run.timeoutMs or Skills.TIMEOUT_MS[run.name])
+    return nil
+end
+
+function loot.update(run, player, now)
     local c = run.target
     if run.phase == nil then
         if queued(run.walk) then return nil end
         if c.square:DistToProper(player:getCurrentSquare()) >= 2 then
             Skills.unreachable[c.key] = true
             State.forgetContainerCount()
-            return 'failed', 'could not reach the container'
+            run.target, run.walk, run.timeoutMs = nil, nil, nil
+            local status, why = retryNext(run, player, now, 'container', loot.start)
+            if status == 'failed' and why:find('^no reachable') then why = 'could not reach the container; ' .. why end
+            return status, why
         end
         run.phase = 'taking'
         if takeItems(run, player) == 0 then
@@ -1871,7 +1893,7 @@ function eat.start(run, player)
     log('eat: ' .. kind .. ' ' .. item:getDisplayName())
 end
 
-function eat.update(run)
+function eat.update(run, player, now)
     if queued(run.action) then
         if run.action:isStarted() then run.started = true end
         return nil
@@ -1884,7 +1906,10 @@ function eat.update(run)
     if run.water then
         State.unreachableWater[run.water.key] = true
         State.forgetWater()
-        return 'failed', 'could not reach the water source'
+        run.water, run.action, run.timeoutMs, run.kind, run.itemName = nil, nil, nil, nil, nil
+        local status, why = retryNext(run, player, now, 'water source', eat.start)
+        if status == 'failed' and why == 'nothing to eat or drink' then why = 'could not reach the water source' end
+        return status, why
     end
     return 'failed', run.kind .. ' did not start'
 end
