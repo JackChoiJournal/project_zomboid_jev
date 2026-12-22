@@ -31,5 +31,8 @@ export function clearChange(prev: GameState, next: GameState): string | null {
   if (prev.player.health - next.player.health >= HEALTH_DROP) return 'health';
   if ((!prev.player.bitten && next.player.bitten) || (!prev.player.injured && next.player.injured)) return 'wound';
   if ((prev.inventory.weapon ?? null) !== (next.inventory.weapon ?? null)) return 'weapon';
+  // tsk_46: while exploring, a container or water coming into range is what it walks for.
+  if ((prev.world.unlootedContainersNearby === 0) !== (next.world.unlootedContainersNearby === 0)) return 'containers';
+  if ((prev.world.waterSourceTiles == null) !== (next.world.waterSourceTiles == null)) return 'water';
   return null;
 }

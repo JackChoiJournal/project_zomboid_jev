@@ -18,12 +18,15 @@
 //   - while a skill runs, Jev is asked again only when the state changed clearly (change.ts) or
 //     reaskMs has passed (waitReaskMs while the skill is wait). Zombies closing in is a clear
 //     change, so flee is still asked about and sent at once.
+// tsk_46: where decide() would send wait with no zombie within 20 and nothing usable, it sends
+//   explore, with the heading kept in explore.ts (heading= and leg= in action.txt).
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { nextSeq, parseAction, writeActionFile, type ActionCommand, type Skill } from './action.js';
 import { clearChange } from './change.js';
 import { decide, FAILED_AT_ONCE_SEC, unusableSkills, type Decision } from './decide.js';
 import { describeState, stateSummary } from './describe.js';
+import { canExplore, DEFAULT_EXPLORE, Heading, type ExploreSettings } from './explore.js';
 import { isJevSkill, JEV_SKILLS, type JevAnswer, type JevClient, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
 
@@ -42,8 +45,10 @@ export interface AutopilotSettings {
   minFallbackProbability: number;
   /** M5: while a skill runs and nothing changes much, ask again after this long (REASK_SEC). */
   reaskMs: number;
-  /** M5: the same while the skill is wait (WAIT_REASK_SEC). */
+  /** M5: the same while the skill is wait or explore (WAIT_REASK_SEC). */
   waitReaskMs: number;
+  /** tsk_46: explore's leg and when its heading changes (EXPLORE_LEG_TILES, EXPLORE_HEADING_TILES/SEC). */
+  explore: ExploreSettings;
 }
 
 export const DEFAULT_SETTINGS: AutopilotSettings = {
@@ -58,6 +63,7 @@ export const DEFAULT_SETTINGS: AutopilotSettings = {
   minFallbackProbability: 0.2,
   reaskMs: 5000,
   waitReaskMs: 10000,
+  explore: DEFAULT_EXPLORE,
 };
 
 export interface AutopilotDeps {
@@ -69,6 +75,8 @@ export interface AutopilotDeps {
   print?: (line: string) => void;
   /** Called with every record after it is logged (M4: the spectator panel). Its errors are caught. */
   onRecord?: (record: DecisionRecord) => void;
+  /** Random numbers in [0, 1) for explore's heading; Math.random by default. */
+  random?: () => number;
 }
 
 /** One line of decisions.jsonl. */
@@ -84,6 +92,8 @@ export interface DecisionRecord {
   action: { seq: number; skill: Skill } | null;
   latencyMs: number | null;
   failuresInARow: number;
+  /** tsk_46: the compass heading sent with an explore command. */
+  heading?: number | null;
 }
 
 /** Why a state was not asked about; returned for tests and the occasional notice. */
@@ -97,9 +107,10 @@ export function formatDecisionLine(r: DecisionRecord): string {
   const nearest = s.nearest != null ? ` (${s.nearest.toFixed(1)})` : '';
   const weapon = s.weapon ? `${s.weapon}${s.weaponCondition != null ? ` ${pct(s.weaponCondition)}` : ''}` : 'no weapon';
   const head = `[jev] #${s.seq} hp ${pct(s.health)} zeds ${s.zombies}${nearest} ${weapon}`;
+  const heading = r.action?.skill === 'explore' && r.heading != null ? ` heading ${r.heading}` : '';
   const what =
     r.action != null
-      ? `${s.skill} -> ${r.action.skill} (${r.decision?.reason ?? r.kind}) seq ${r.action.seq}`
+      ? `${s.skill} -> ${r.action.skill}${heading} (${r.decision?.reason ?? r.kind}) seq ${r.action.seq}`
       : `${s.skill} kept (${r.decision?.reason ?? r.kind})`;
   if (!r.jev) return `${head} | ${r.kind === 'fallback' ? 'FALLBACK' : 'ERROR'} ${r.error} | ${what}`;
   const probs = JEV_SKILLS.map((k) => `${k} ${p2(r.jev!.probabilities[k])}`).join(' ');
@@ -130,6 +141,8 @@ export class Autopilot {
   private readonly coolUntil = new Map<JevSkill, number>();
   /** M5: flee commands sent in a row while zombies stayed within 20 tiles. */
   private fleesInARow = 0;
+  /** tsk_46: the way explore walks, kept across legs. */
+  readonly heading: Heading;
   /** Calls made to Jev in this run, for the summary line. */
   calls = 0;
 
@@ -137,6 +150,7 @@ export class Autopilot {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
     this.print = deps.print ?? ((line) => console.log(line));
+    this.heading = new Heading(deps.settings.explore, deps.random);
   }
 
   /** Check for stale state once a second. */
@@ -239,7 +253,8 @@ export class Autopilot {
       this.pending = null;
     }
     if (state.skill.status === 'running' && this.lastAsked && this.lastAskAt !== null) {
-      const reask = state.skill.name === 'wait' ? this.deps.settings.waitReaskMs : this.deps.settings.reaskMs;
+      const idle = state.skill.name === 'wait' || state.skill.name === 'explore';
+      const reask = idle ? this.deps.settings.waitReaskMs : this.deps.settings.reaskMs;
       if (now - this.lastAskAt < reask && !clearChange(this.lastAsked, state)) return 'steady';
     }
     return null;
@@ -297,23 +312,29 @@ export class Autopilot {
 
     if (answer) {
       this.failures = 0;
+      const unusable = unusableSkills(state);
       const decision = decide({
         current: state.skill,
         answer,
         threshold: this.deps.settings.threshold,
         cooling: new Set(cooling.keys()),
         minFallbackProbability: this.deps.settings.minFallbackProbability,
-        unusable: unusableSkills(state),
+        unusable,
+        canExplore: canExplore(state, new Set([...unusable, ...cooling.keys()])),
       });
       this.lastAsked = state;
-      const action = decision.act
-        ? await this.write(decision.skill, { confidence: answer.confidence.toFixed(2), source: 'jev' })
-        : null;
+      const extra: ActionCommand['extra'] = { confidence: answer.confidence.toFixed(2), source: 'jev' };
+      if (decision.act && decision.skill === 'explore') {
+        extra.heading = this.heading.next(state, this.now());
+        extra.leg = this.deps.settings.explore.legTiles;
+      }
+      const action = decision.act ? await this.write(decision.skill, extra) : null;
       if (action) {
         this.lastAsked = { ...state, skill: { name: action.skill, status: 'running', elapsedSec: 0 } };
         this.fleesInARow = action.skill === 'flee' && state.threats.countWithin20 > 0 ? this.fleesInARow + 1 : 0;
       }
-      await this.record({ kind: 'decision', state, description, jev: answer, error: null, decision, action, latencyMs });
+      const heading = action?.skill === 'explore' ? (extra.heading as number) : null;
+      await this.record({ kind: 'decision', state, description, jev: answer, error: null, decision, action, latencyMs, heading });
       return;
     }
 
@@ -337,7 +358,7 @@ export class Autopilot {
     return { seq, skill };
   }
 
-  private async record(r: Omit<DecisionRecord, 'time' | 'state' | 'failuresInARow'> & { state: GameState }) {
+  private async record(r: Omit<DecisionRecord, 'time' | 'state' | 'failuresInARow' | 'heading'> & { state: GameState; heading?: number | null }) {
     const line: DecisionRecord = {
       time: new Date(this.now()).toISOString(),
       kind: r.kind,
@@ -349,6 +370,7 @@ export class Autopilot {
       action: r.action,
       latencyMs: r.latencyMs,
       failuresInARow: this.failures,
+      ...(r.heading != null ? { heading: r.heading } : {}),
     };
     this.print(formatDecisionLine(line));
     try {

@@ -3953,3 +3953,79 @@ describe('hungry or thirsty: loot goes for food first, eat drinks from clean wat
     expect(out).toEqual({ status: 'failed', reason: 'could not reach the water source', water: 'nil' });
   });
 });
+
+describe('explore walks one leg toward the heading the bridge sent (tsk_46)', () => {
+  // The player stands at 100.5,100.5. Compass degrees: 0 north (y down), 90 east (x up).
+  const TARGET = 'function TARGET(run) return run.target and { x = run.target:getX(), y = run.target:getY() } end';
+
+  it('reads heading and leg from action.txt', () => {
+    expect(
+      runLua(`
+        local Action = require('JevPlays/Action')
+        return Action.parse('seq=7\\nskill=explore\\nheading=225\\nleg=30\\nconfidence=0.41\\n', 6)
+      `),
+    ).toEqual({ seq: 7, skill: 'explore', heading: 225, leg: 30 });
+  });
+
+  it('walks leg tiles toward the heading and is done on arrival', () => {
+    const out = runLua(`
+      local Skills = require('JevPlays/Skills')
+      ${TARGET}
+      local run = Skills.start('explore', PLAYER, 0, 1, { heading = 90, leg = 30 })
+      local first = { status = run.status, target = TARGET(run), walk = QUEUE()[1] and QUEUE()[1].__class }
+      PLAYER.x, PLAYER.y = 129.5, 100.5
+      Skills.update(run, PLAYER, 20000)
+      local r = { first = first, status = run.status, reason = run.reason }
+      PLAYER.x, PLAYER.y = 100.5, 100.5
+      return r
+    `) as { first: { status: string; target: { x: number; y: number }; walk: string }; status: string; reason: string };
+    expect(out.first).toEqual({ status: 'running', target: { x: 130, y: 100 }, walk: 'ISWalkToTimedAction' });
+    expect(out.status).toBe('done');
+    expect(out.reason).toBe('walked 29 tiles toward the east');
+  });
+
+  it('turns a little when the leg ends in water, and shortens it when it must', () => {
+    const out = runLua(`
+      local Skills = require('JevPlays/Skills')
+      ${TARGET}
+      local square = SQUARE
+      SQUARE = function(x, y)
+        local s = square(x, y)
+        function s:isWaterSquare() return y < 80 and x < 115 end   -- a lake north, 20 tiles off
+        return s
+      end
+      local run = Skills.start('explore', PLAYER, 0, 1, { heading = 0, leg = 30 })
+      return { target = TARGET(run), turn = run.turn }
+    `) as { target: { x: number; y: number }; turn: number };
+    expect(out.turn).not.toBe(0);
+    expect(out.target.y >= 80 || out.target.x >= 115).toBe(true);
+  });
+
+  it('a walk stuck for 4 s tries another way; with nowhere to go it fails', () => {
+    const out = runLua(`
+      local Skills = require('JevPlays/Skills')
+      ${TARGET}
+      local run = Skills.start('explore', PLAYER, 0, 1, { heading = 180, leg = 30 })
+      local first = TARGET(run)
+      Skills.update(run, PLAYER, 500)
+      Skills.update(run, PLAYER, 4600)          -- 4.1 s with no step nearer
+      local second = TARGET(run)
+      local tries = run.tries
+      local square = SQUARE
+      SQUARE = function(x, y) local s = square(x, y); function s:isFree() return false end; return s end
+      local stuck = Skills.start('explore', PLAYER, 0, 2, { heading = 180 })
+      return { first = first, second = second, tries = tries, status = run.status,
+        stuckStatus = stuck.status, stuckReason = stuck.reason }
+    `) as { first: { x: number; y: number }; second: { x: number; y: number }; tries: number; status: string; stuckStatus: string; stuckReason: string };
+    expect(out.status).toBe('running');
+    expect(out.tries).toBe(2);
+    expect(Math.hypot(out.second.x - out.first.x, out.second.y - out.first.y)).toBeGreaterThan(3);
+    expect(out.stuckStatus).toBe('failed');
+    expect(out.stuckReason).toBe('no square to walk to toward the south');
+  });
+
+  it('Main passes the command on, so explore gets its heading', () => {
+    const src = readFileSync(path.join(modDir, 'Main.lua'), 'utf8');
+    expect(src).toMatch(/Skills\.start\(cmd\.skill, player, now, cmd\.seq, cmd\)/);
+  });
+});

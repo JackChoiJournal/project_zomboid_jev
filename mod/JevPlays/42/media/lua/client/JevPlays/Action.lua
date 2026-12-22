@@ -3,14 +3,15 @@
 --   seq=318
 --   skill=flee
 --   confidence=0.91
--- Only seq and skill are used; other keys are for debugging.
+-- seq and skill are what every command has; explore also reads heading= (compass degrees) and
+-- leg= (tiles), tsk_46. Other keys are for debugging.
 -- Action.parse is plain Lua 5.1 with no game globals, so it is tested outside the game (fengari).
 
 local Action = {}
 
 Action.FILE = 'JevPlays/action.txt'
 
-Action.SKILLS = { flee = true, fight = true, loot = true, eat = true, wait = true }
+Action.SKILLS = { flee = true, fight = true, loot = true, eat = true, wait = true, explore = true }
 
 local function trim(s)
     return (string.match(s, '^%s*(.-)%s*$'))
@@ -43,7 +44,12 @@ function Action.parse(text, lastSeq)
     if lastSeq and seq <= lastSeq then
         return nil, 'stale'
     end
-    return { seq = seq, skill = skill }
+    local cmd = { seq = seq, skill = skill }
+    for _, key in ipairs({ 'heading', 'leg' }) do
+        local n = values[key] and string.match(values[key], '^%d+%.?%d*$') and tonumber(values[key])
+        if n then cmd[key] = n end
+    end
+    return cmd
 end
 
 --- Read the whole file (action.txt unless another is named) with the game's getFileReader.

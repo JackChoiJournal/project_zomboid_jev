@@ -2,7 +2,8 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 /** Skills the JevPlays mod runs from action.txt (M2). travel comes in M6. */
-export const SKILLS = ['flee', 'fight', 'loot', 'eat', 'wait'] as const;
+// explore (tsk_46): the bridge's stand-in for wait when nothing is near; Jev does not pick it.
+export const SKILLS = ['flee', 'fight', 'loot', 'eat', 'wait', 'explore'] as const;
 export type Skill = (typeof SKILLS)[number];
 
 export function isSkill(s: string): s is Skill {

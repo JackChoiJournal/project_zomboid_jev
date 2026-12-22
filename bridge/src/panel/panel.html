@@ -109,7 +109,7 @@
 
 <script>
   const SKILLS = [['flee', '逃跑'], ['fight', '戰鬥'], ['loot', '搜刮'], ['eat', '吃喝']];
-  const NAMES = { flee: '逃跑', fight: '戰鬥', loot: '搜刮', eat: '吃喝', wait: '待機', travel: '移動' };
+  const NAMES = { flee: '逃跑', fight: '戰鬥', loot: '搜刮', eat: '吃喝', wait: '待機', explore: '探索', travel: '移動' };
   const STATUS = { running: '執行中', done: '完成', failed: '失敗' };
   const $ = (id) => document.getElementById(id);
   if (!window.obsstudio) document.documentElement.classList.add('browser');
@@ -173,7 +173,7 @@
     $('recent-list').innerHTML = d.recent.map((r) => {
       const t = new Date(r.time).toLocaleTimeString('en-GB', { hour12: false });
       const kept = r.reason === 'low-confidence' ? ' · 信心不足，維持' : r.reason === 'cooldown' ? ' · 冷卻中，維持' : r.reason === 'unusable' ? ' · 用不上，維持' : ' · 維持';
-      const cool = r.reason === 'cooldown' ? '（冷卻中）' : r.reason === 'unusable' ? '（用不上）' : '';
+      const cool = r.reason === 'cooldown' ? '（冷卻中）' : r.reason === 'unusable' ? '（用不上）' : r.reason === 'explore' ? '（附近都用不上）' : '';
       const what = r.choice
         ? `${NAMES[r.choice] || r.choice} ${p2(r.probability)}` + (r.to ? `${cool} → ${NAMES[r.to] || r.to}` : kept)
         : (r.kind === 'fallback' ? '連續失敗 → 待機' : 'Jev 沒回應');

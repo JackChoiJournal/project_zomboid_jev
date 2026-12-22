@@ -81,7 +81,7 @@ local function handleCommand(player, now, cmd)
         return
     end
     Skills.stop(run, player, now)
-    JevPlays.run = Skills.start(cmd.skill, player, now, cmd.seq)
+    JevPlays.run = Skills.start(cmd.skill, player, now, cmd.seq, cmd)
 end
 
 local function readAction(player, now)

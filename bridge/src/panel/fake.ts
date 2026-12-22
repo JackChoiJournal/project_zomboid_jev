@@ -32,7 +32,7 @@ export function fakeRecord(opts: {
   choice: JevSkill | null;
   probs?: [number, number, number, number];
   danger?: number;
-  to?: JevSkill | 'wait' | null;
+  to?: JevSkill | 'wait' | 'explore' | null;
   reason?: string;
   latencyMs?: number;
   inputTokens?: number;

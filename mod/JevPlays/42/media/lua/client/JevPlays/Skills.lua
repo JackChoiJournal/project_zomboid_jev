@@ -1,4 +1,4 @@
--- The skills the bridge can ask for: flee, fight, loot, eat, wait.
+-- The skills the bridge can ask for: flee, fight, loot, eat, wait, explore.
 -- Each skill queues the game's own timed actions (ISTimedActionQueue) and pathfinding;
 -- nothing simulates key presses. Classes were checked against the Build 42 game Lua
 -- (media/lua/client/TimedActions, media/lua/shared/TimedActions, luautils).
@@ -23,7 +23,7 @@ Skills.WEAPON_ORDER = { 'melee' }
 Skills.FIGHT_RANGE = 6
 
 -- Real-time limits from the plan. eat has none in the plan; 60 s only keeps it from hanging.
-Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000 }
+Skills.TIMEOUT_MS = { flee = 15000, fight = 20000, loot = 30000, eat = 60000, explore = 60000 }
 
 local FLEE_SAFE_RADIUS = 20
 local FLEE_MIN_DIST, FLEE_MAX_DIST = 10, 15
@@ -1860,7 +1860,120 @@ function wait.update() return nil end
 
 ----------------------------------------------------------------------------------------------
 
-local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, wait = wait }
+----------------------------------------------------------------------------------------------
+-- explore (tsk_46, Jack cnv_132 msg_24): with nothing to do near by, walk one leg of about
+-- Skills.EXPLORE_LEG tiles toward the heading the bridge sent (compass degrees: 0 north, 90 east),
+-- with the game's own path finding. A leg that cannot be walked straight on turns a little
+-- (20, 40, 60, 90 degrees either way) or gets shorter. The bridge keeps the heading across legs and
+-- asks Jev again after each one, so loot, eat or flee take over as soon as there is something.
+-- Ends: done when the leg's end is reached; failed when no leg in any of those directions can be
+-- walked (EXPLORE_MAX_TRIES walks that did not get there), or after 60 s.
+
+local explore = {}
+
+Skills.EXPLORE_LEG = 30                 -- tiles a leg walks, unless the command says leg=
+local EXPLORE_LEG_MIN, EXPLORE_LEG_MAX = 8, 60
+local EXPLORE_TURNS = { 0, 20, -20, 40, -40, 60, -60, 90, -90 }
+local EXPLORE_SHORTER = { 1, 0.66, 0.4 } -- the leg's length times these when the whole leg cannot be
+local EXPLORE_MAX_TRIES = 4             -- walks in one leg before giving up the heading
+local EXPLORE_STUCK_MS = 4000           -- no step nearer the leg's end for this long: stuck
+local EXPLORE_ARRIVED = 2.5
+
+local COMPASS = { 'north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west' }
+-- Kahlua's % gives negative results, so the wrap-around is done with floor.
+local function wrap(n, m)
+    return n - math.floor(n / m) * m
+end
+function Skills.compassWord(deg)
+    return COMPASS[wrap(math.floor((wrap(deg, 360) + 22.5) / 45), 8) + 1]
+end
+
+local function randomHeading()
+    if ZombRand then return ZombRand(360) end
+    return math.random(0, 359)
+end
+
+--- The square a leg toward `deg` (compass degrees) of `len` tiles ends on, or nil when that square
+--- is not loaded, cannot be stood on, or is one this run already failed to reach.
+local function legSquare(player, deg, len, tried)
+    local r = math.rad(deg)
+    local x = math.floor(player:getX() + math.sin(r) * len)
+    local y = math.floor(player:getY() - math.cos(r) * len)
+    if tried[x .. ',' .. y] then return nil end
+    local ok, sq = pcall(function() return getCell():getGridSquare(x, y, player:getZ()) end)
+    if not ok or not walkable(sq) then return nil end
+    return sq
+end
+
+--- Start the walk of a leg: the heading first, then turned a little, then shorter.
+local function exploreWalk(run, player, now)
+    for _, k in ipairs(EXPLORE_SHORTER) do
+        for _, turn in ipairs(EXPLORE_TURNS) do
+            local sq = legSquare(player, run.heading + turn, run.leg * k, run.tried)
+            if sq then
+                markTried(run.tried, sq)
+                run.target, run.turn = sq, turn
+                run.tries = run.tries + 1
+                run.bestDist, run.progressAt = nil, now
+                run.walk = ISWalkToTimedAction:new(player, sq)
+                ISTimedActionQueue.add(run.walk)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function explore.start(run, player, now)
+    local o = run.opts or {}
+    run.heading = wrap(tonumber(o.heading) or randomHeading(), 360)
+    run.leg = math.max(EXPLORE_LEG_MIN, math.min(EXPLORE_LEG_MAX, tonumber(o.leg) or Skills.EXPLORE_LEG))
+    run.tried, run.tries = {}, 0
+    run.fromX, run.fromY = player:getX(), player:getY()
+    if not exploreWalk(run, player, now) then
+        return 'failed', 'no square to walk to toward the ' .. Skills.compassWord(run.heading)
+    end
+    log(string.format('explore: walking %d tiles toward the %s (heading %d)', math.floor(run.leg),
+        Skills.compassWord(run.heading + run.turn), math.floor(run.heading)))
+end
+
+local function walked(run, player)
+    local dx, dy = player:getX() - run.fromX, player:getY() - run.fromY
+    return math.floor(math.sqrt(dx * dx + dy * dy) + 0.5)
+end
+
+function explore.update(run, player, now)
+    if queued(run.walk) then
+        local d = distTo(player, run.target)
+        if d <= EXPLORE_ARRIVED then
+            return 'done', 'walked ' .. walked(run, player) .. ' tiles toward the ' .. Skills.compassWord(run.heading)
+        end
+        if not run.bestDist or d < run.bestDist - 0.5 then
+            run.bestDist, run.progressAt = d, now
+            return nil
+        end
+        if now and run.progressAt and now - run.progressAt >= EXPLORE_STUCK_MS then
+            log(string.format('explore: stuck %.1f tiles from %d,%d; trying another way', d, run.target:getX(),
+                run.target:getY()))
+            ISTimedActionQueue.clear(player)
+            if run.tries >= EXPLORE_MAX_TRIES or not exploreWalk(run, player, now) then
+                return 'failed', 'stuck, no way on toward the ' .. Skills.compassWord(run.heading)
+            end
+        end
+        return nil
+    end
+    if distTo(player, run.target) <= EXPLORE_ARRIVED then
+        return 'done', 'walked ' .. walked(run, player) .. ' tiles toward the ' .. Skills.compassWord(run.heading)
+    end
+    -- The walk ended without arriving: no path. Try another square.
+    if run.tries >= EXPLORE_MAX_TRIES or not exploreWalk(run, player, now) then
+        return 'failed', 'no path toward the ' .. Skills.compassWord(run.heading)
+    end
+end
+
+----------------------------------------------------------------------------------------------
+
+local IMPL = { flee = flee, fight = fight, loot = loot, eat = eat, wait = wait, explore = explore }
 
 local function finish(run, player, now, status, reason)
     run.status = status
@@ -1875,8 +1988,9 @@ local function finish(run, player, now, status, reason)
 end
 
 --- Start a skill. Returns the run; it may already be done or failed.
-function Skills.start(name, player, now, seq)
-    local run = { name = name, status = 'running', startMs = now, seq = seq }
+--- opts: what else the command said (explore reads heading and leg); may be nil.
+function Skills.start(name, player, now, seq, opts)
+    local run = { name = name, status = 'running', startMs = now, seq = seq, opts = opts }
     log('skill ' .. name .. ' started (seq ' .. tostring(seq) .. ')')
     local ok, status, reason = pcall(IMPL[name].start, run, player, now)
     if not ok then

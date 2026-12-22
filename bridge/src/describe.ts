@@ -124,10 +124,12 @@ export function describeHistory(s: GameState, ctx: DescribeContext = {}): string
 export function describeState(s: GameState, ctx: DescribeContext = {}): string {
   const p = s.player;
   const wounds = [p.injured ? 'injured' : 'not injured', p.bitten ? 'BITTEN' : 'not bitten'].join(', ');
+  // tsk_46: explore is not one of Jev's choices, so it is said in words.
+  const name = s.skill.name === 'explore' ? 'exploring (walking one way to find something)' : s.skill.name;
   const skill =
     s.skill.status === 'running'
-      ? `Current skill: ${s.skill.name}, running for ${Math.round(s.skill.elapsedSec)} s.`
-      : `Current skill: ${s.skill.name}, ${s.skill.status} after ${Math.round(s.skill.elapsedSec)} s.`;
+      ? `Current skill: ${name}, running for ${Math.round(s.skill.elapsedSec)} s.`
+      : `Current skill: ${name}, ${s.skill.status} after ${Math.round(s.skill.elapsedSec)} s.`;
   return [
     `Health: ${pct(p.health)} (${wounds}).`,
     describeThreats(s),

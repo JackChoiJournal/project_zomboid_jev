@@ -6,9 +6,11 @@
 //   - Jev chose a skill that has nothing to work on (flee or fight with no zombie within 20 tiles,
 //     loot with no unsearched container, eat with nothing to eat or drink) -> the same stand-in
 //     rule. M5's first real run fled from nobody once eat was cooling;
+//   - the target is wait, and canExplore (no zombie within 20 and nothing usable: canExplore in
+//     explore.ts) -> the target is explore instead (tsk_46): walk on rather than stand;
 //   - the current skill is done or failed      -> take the target;
-//   - the current skill is wait (it never ends by itself, and the mod starts in it) -> treated as
-//     idle: take the target;
+//   - the current skill is wait or explore (wait never ends by itself, the mod starts in it, and
+//     explore is only the stand-in for it) -> treated as idle: take the target;
 //   - the target is flee                       -> always, at once;
 //   - the current skill is still running       -> switch only to a different skill, and only when
 //                                                 Jev's confidence in it is at least the threshold;
@@ -19,7 +21,7 @@ import { JEV_SKILLS, type JevAnswer, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
 
 export type Decision =
-  | { act: true; skill: Skill; reason: 'idle' | 'flee' | 'switch' | 'cooldown' | 'unusable' }
+  | { act: true; skill: Skill; reason: 'idle' | 'flee' | 'switch' | 'cooldown' | 'unusable' | 'explore' }
   | { act: false; reason: 'same' | 'low-confidence' | 'cooldown' | 'unusable' };
 
 /** A skill that failed within this many seconds failed at once: sending it again would fail the same way. */
@@ -36,6 +38,8 @@ export interface DecideInput {
   minFallbackProbability?: number;
   /** Skills with nothing to work on now (unusableSkills); treated like cooling ones. */
   unusable?: ReadonlySet<JevSkill>;
+  /** tsk_46: send explore where the target would be wait (canExplore in explore.ts). */
+  canExplore?: boolean;
 }
 
 /** Skills that have nothing to work on in this state: sending them would end or fail at once. */
@@ -69,6 +73,7 @@ export function decide({
   cooling = new Set(),
   minFallbackProbability = 0.2,
   unusable = new Set(),
+  canExplore = false,
 }: DecideInput): Decision {
   let target: Skill = answer.choice;
   let confidence = answer.confidence;
@@ -80,10 +85,13 @@ export function decide({
     confidence = alt ? answer.probabilities[alt] : 0;
   }
 
-  const idle = current.status !== 'running' || current.name === 'wait';
+  const explore = target === 'wait' && canExplore;
+  if (explore) target = 'explore';
+
+  const idle = current.status !== 'running' || current.name === 'wait' || current.name === 'explore';
   if (current.status === 'running' && current.name === target) return { act: false, reason: why ?? 'same' };
-  if (idle) return { act: true, skill: target, reason: why ?? 'idle' };
-  if (target === 'wait') return { act: false, reason: why ?? 'same' };
+  if (idle) return { act: true, skill: target, reason: explore ? 'explore' : (why ?? 'idle') };
+  if (target === 'wait' || target === 'explore') return { act: false, reason: why ?? 'same' };
   if (target === 'flee') return { act: true, skill: 'flee', reason: 'flee' };
   if (confidence >= threshold) return { act: true, skill: target, reason: why ?? 'switch' };
   return { act: false, reason: 'low-confidence' };
