@@ -70,7 +70,10 @@ export function unusableSkills(s: GameState, unnoticedSafeTiles = UNNOTICED_SAFE
   } else if (noticed === 0 && nearest !== undefined && nearest > unnoticedSafeTiles) {
     out.add('flee');
   }
-  if (s.threats.countWithin20 === 0 || (noticed ?? 0) > 0 || s.world.unlootedContainersNearby === 0) out.add('sneak');
+  // an older mod (no noticedCount) has no sneak either
+  if (noticed === null || s.threats.countWithin20 === 0 || noticed > 0 || s.world.unlootedContainersNearby === 0) {
+    out.add('sneak');
+  }
   if (s.world.unlootedContainersNearby === 0) out.add('loot');
   // tsk_44: with nothing carried, eat still drinks from clean water near by when thirsty.
   const water = s.world.waterSourceTiles != null && s.player.thirst > THIRST_DRINK_MIN;

@@ -74,7 +74,9 @@ describe('clearChange', () => {
 
 describe('unusable skills', () => {
   it('flee and fight need a zombie, loot a container, eat something to eat or drink', () => {
-    expect([...unusableSkills(makeState(1))]).toEqual([]);
+    const s = makeState(1);
+    expect([...unusableSkills(StateSchema.parse({ ...s, threats: { ...s.threats, noticedCount: 0 } }))]).toEqual([]);
+    expect([...unusableSkills(s)]).toEqual(['sneak']); // an older mod without noticedCount cannot sneak
     const empty = makeState(1, { threats: calm, inventory: { food: 0, drinks: 0 } });
     expect([...unusableSkills(StateSchema.parse({ ...empty, world: { ...empty.world, unlootedContainersNearby: 0 } }))].sort()).toEqual(
       ['eat', 'fight', 'flee', 'loot', 'sneak'],

@@ -108,6 +108,21 @@ describe('flee and sneak usable or not (tsk_45)', () => {
     });
   });
 
+  it('Jack cnv_132 msg_29: one unnoticed zombie at the 20-tile edge no longer makes loot and flee take turns', () => {
+    // on d974826 (no noticed flags): loot walked toward a zombie at 17-20 tiles, Jev picked flee, flee ended
+    // after 1 s once it was past 20 tiles, loot started again: about every 8 s. With the flags, loot goes on.
+    const s = makeState(1, { zeds: [{ dist: 17.3, dir: 'NW' }], skill: run('loot', 3) });
+    const a = answer({ flee: 0.4, loot: 0.35, eat: 0.1, sneak: 0.1 });
+    expect(decide({ current: s.skill, answer: a, threshold: 0.6, unusable: unusableSkills(s) })).toEqual({
+      act: false,
+      reason: 'unusable',
+    });
+    // the same state from the older mod still flees, as before
+    const old = StateSchema.parse({ ...s, threats: { countWithin20: 1, nearest: [{ dist: 17.3, dir: 'NW' }] } });
+    expect(unusableSkills(old).has('flee')).toBe(false);
+    expect(unusableSkills(old).has('sneak')).toBe(true);
+  });
+
   it('a zombie coming: flee at once, also over a running sneak', () => {
     const s = makeState(1, { zeds: [{ dist: 6, noticed: true }], skill: run('sneak', 4) });
     const a = answer({ flee: 0.4, fight: 0.35, sneak: 0.2 });
