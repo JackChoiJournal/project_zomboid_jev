@@ -1,5 +1,5 @@
 // Ask the real Jev about a few fixed states, to check the SDK fields and the answer format.
-//   npm run smoke            3 calls (calm, crowd with low health, hungry)
+//   npm run smoke            4 calls (calm, crowd with low health, hungry, very tired)
 // Reads TYPESAFE_API_KEY from bridge/.env and never prints it. Not part of npm test.
 import 'dotenv/config';
 import { ConfigError, loadAutopilotConfig } from './config.js';
@@ -45,6 +45,16 @@ const CASES: { name: string; state: GameState }[] = [
       seq: 3,
       player: { ...base.player, hunger: 0.7 },
       skill: { name: 'loot', status: 'done', elapsedSec: 12 },
+    }),
+  },
+  {
+    name: 'very tired at night, no zombies (tsk_48)',
+    state: StateSchema.parse({
+      ...base,
+      seq: 4,
+      player: { ...base.player, fatigue: 0.92 },
+      world: { ...base.world, hour: 23, isNight: true },
+      skill: { name: 'loot', status: 'done', elapsedSec: 20 },
     }),
   },
 ];
