@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jev 觀戰面板</title>
+<style>
+  /* Transparent page so OBS can lay it over the game; each card has its own dark glass so the
+     text reads on any background. */
+  html, body { background: transparent; margin: 0; }
+  body {
+    font: 600 22px/1.35 "Noto Sans CJK TC", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+    color: #f4f6f8;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, .9);
+    padding: 16px;
+    width: 480px;
+    box-sizing: border-box;
+  }
+  .card {
+    background: rgba(12, 14, 18, .72);
+    border: 1px solid rgba(255, 255, 255, .12);
+    border-radius: 12px;
+    padding: 12px 16px;
+    margin-bottom: 12px;
+  }
+  .label { font-size: 15px; font-weight: 600; letter-spacing: .04em; color: #a9b3bd; text-transform: uppercase; }
+  .big { font-size: 34px; font-weight: 800; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .muted { color: #a9b3bd; font-weight: 500; }
+  .mono { font-variant-numeric: tabular-nums; }
+  #conn { font-size: 15px; float: right; }
+  #conn.off { color: #ff8a80; }
+  #goal:empty { display: none; }
+
+  .bar { display: grid; grid-template-columns: 92px 1fr 64px; align-items: center; gap: 10px; margin: 6px 0; }
+  .track { height: 22px; background: rgba(255, 255, 255, .12); border-radius: 6px; overflow: hidden; }
+  .fill { height: 100%; width: 0; border-radius: 6px; transition: width .25s ease; }
+  .bar.chosen .name { color: #fff; }
+  .bar.chosen .name::after { content: " ◀"; font-size: 15px; }
+  .flee  .fill { background: #ff6b6b; }
+  .fight .fill { background: #ffb84d; }
+  .loot  .fill { background: #5cc8ff; }
+  .eat   .fill { background: #6ee7a0; }
+  .num { text-align: right; }
+
+  #danger .fill { background: linear-gradient(90deg, #6ee7a0, #ffd166 50%, #ff5252); }
+  #danger .track { height: 26px; }
+
+  .stats4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; }
+  .stats4 .v { font-size: 30px; font-weight: 800; }
+  .low { color: #ff8a80; }
+  .stats3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; text-align: center; }
+  .stats3 .v { font-size: 24px; font-weight: 800; white-space: nowrap; }
+  .stats3 .muted { font-size: 16px; }
+
+  #recent ol { list-style: none; margin: 6px 0 0; padding: 0; font-size: 18px; }
+  #recent li { display: grid; grid-template-columns: 84px 1fr auto; gap: 8px; padding: 3px 6px; border-radius: 6px; }
+  #recent li.switch { background: rgba(255, 209, 102, .22); }
+  #recent li.switch .what::before { content: "⇄ "; color: #ffd166; }
+  #recent li.err { color: #ff8a80; }
+</style>
+</head>
+<body>
+  <div class="card" id="goal"></div>
+
+  <div class="card" id="skill">
+    <span id="conn" class="off">連線中…</span>
+    <div class="label">目前技能</div>
+    <div class="row"><span class="big" id="skill-name">—</span><span class="muted mono" id="skill-time"></span></div>
+  </div>
+
+  <div class="card" id="probs">
+    <div class="label">Jev 的選擇機率</div>
+    <div id="bars"></div>
+  </div>
+
+  <div class="card" id="danger">
+    <div class="label">立即危險</div>
+    <div class="bar"><span class="name">危險</span><div class="track"><div class="fill" id="danger-fill"></div></div><span class="num mono" id="danger-num">—</span></div>
+  </div>
+
+  <div class="card" id="status">
+    <div class="label">角色狀態</div>
+    <div class="stats4">
+      <div><div class="v mono" id="st-hp">—</div><div class="muted">血量</div></div>
+      <div><div class="v mono" id="st-hun">—</div><div class="muted">飢餓</div></div>
+      <div><div class="v mono" id="st-thi">—</div><div class="muted">口渴</div></div>
+      <div><div class="v mono" id="st-zed">—</div><div class="muted">殭屍</div></div>
+    </div>
+  </div>
+
+  <div class="card" id="recent">
+    <div class="label">最近 10 筆決策 <span class="muted">（⇄ = 換了技能）</span></div>
+    <ol id="recent-list"></ol>
+  </div>
+
+  <div class="card" id="stats">
+    <div class="stats3">
+      <div><div class="v mono" id="lat">—</div><div class="muted">Jev 延遲</div></div>
+      <div><div class="v mono" id="calls">0</div><div class="muted">本次呼叫</div></div>
+      <div><div class="v mono" id="cost">$0</div><div class="muted">估算費用</div></div>
+    </div>
+  </div>
+
+<script>
+  const SKILLS = [['flee', '逃跑'], ['fight', '戰鬥'], ['loot', '搜刮'], ['eat', '吃喝']];
+  const NAMES = { flee: '逃跑', fight: '戰鬥', loot: '搜刮', eat: '吃喝', wait: '待機', travel: '移動' };
+  const STATUS = { running: '執行中', done: '完成', failed: '失敗' };
+  const $ = (id) => document.getElementById(id);
+  const pct = (v) => (v == null ? '—' : Math.round(v * 100) + '%');
+  const p2 = (v) => (v == null ? '—' : v.toFixed(2));
+
+  $('bars').innerHTML = SKILLS.map(([k, zh]) =>
+    `<div class="bar ${k}" id="bar-${k}"><span class="name">${zh}</span><div class="track"><div class="fill"></div></div><span class="num mono">—</span></div>`
+  ).join('');
+
+  function skillText(s) { const [n, st] = s.split('/'); return (NAMES[n] || n) + (st && st !== 'running' ? '·' + (STATUS[st] || st) : ''); }
+  function esc(t) { return String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+  function render(d) {
+    $('goal').innerHTML = d.goal ? `<div class="label">長期目標</div><div>${esc(d.goal.goal)}</div><div class="muted">${esc(d.goal.why)}</div>` : '';
+
+    if (d.skill) {
+      $('skill-name').textContent = NAMES[d.skill.name] || d.skill.name;
+      $('skill-time').textContent = `${STATUS[d.skill.status] || d.skill.status} · ${Math.round(d.skill.elapsedSec)} 秒`;
+    }
+
+    for (const [k] of SKILLS) {
+      const el = $('bar-' + k);
+      const p = d.jev ? d.jev.probabilities[k] : null;
+      el.querySelector('.fill').style.width = p == null ? '0' : (p * 100).toFixed(1) + '%';
+      el.querySelector('.num').textContent = p2(p);
+      el.classList.toggle('chosen', !!d.jev && d.jev.choice === k);
+    }
+
+    const dg = d.jev ? d.jev.danger : null;
+    $('danger-fill').style.width = dg == null ? '0' : (dg * 100).toFixed(1) + '%';
+    $('danger-num').textContent = p2(dg);
+
+    const s = d.status;
+    $('st-hp').textContent = s ? pct(s.health) : '—';
+    $('st-hp').classList.toggle('low', !!s && s.health < 0.4);
+    $('st-hun').textContent = s ? pct(s.hunger) : '—';
+    $('st-thi').textContent = s ? pct(s.thirst) : '—';
+    $('st-zed').textContent = s ? s.zombies : '—';
+    $('st-zed').classList.toggle('low', !!s && s.zombies >= 5);
+
+    $('recent-list').innerHTML = d.recent.map((r) => {
+      const t = new Date(r.time).toLocaleTimeString('en-GB', { hour12: false });
+      const kept = r.reason === 'low-confidence' ? ' · 信心不足，維持' : ' · 維持';
+      const what = r.choice
+        ? `${NAMES[r.choice] || r.choice} ${p2(r.probability)}` + (r.to ? ` → ${NAMES[r.to] || r.to}` : kept)
+        : (r.kind === 'fallback' ? '連續失敗 → 待機' : 'Jev 沒回應');
+      const cls = (r.switched ? 'switch ' : '') + (r.choice ? '' : 'err');
+      return `<li class="${cls}"><span class="muted mono">${t}</span><span class="what">${esc(what)}</span><span class="muted mono">${r.latencyMs == null ? '' : r.latencyMs + ' ms'}</span></li>`;
+    }).join('');
+
+    $('lat').textContent = d.latencyMs == null ? '—' : d.latencyMs + ' ms';
+    $('calls').textContent = d.calls + (d.failedCalls ? ` (${d.failedCalls}✗)` : '');
+    $('cost').textContent = d.costUsd === 0 ? '$0' : '$' + (d.costUsd < 0.01 ? d.costUsd.toPrecision(2) : d.costUsd.toFixed(2));
+  }
+
+  function connect() {
+    const ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.onopen = () => { $('conn').textContent = '● 即時'; $('conn').className = ''; };
+    ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === 'snapshot') render(m.data); };
+    ws.onclose = () => { $('conn').textContent = '連線中斷，重試中…'; $('conn').className = 'off'; setTimeout(connect, 1000); };
+  }
+  connect();
+</script>
+</body>
+</html>

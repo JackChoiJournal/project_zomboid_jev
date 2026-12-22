@@ -3,9 +3,10 @@
 // In both, `npm run cmd -- <skill|scenario|testkit|...>` still works from another terminal.
 import 'dotenv/config';
 import { Autopilot } from './autopilot.js';
-import { ConfigError, loadAutopilotConfig, loadConfig } from './config.js';
+import { ConfigError, loadAutopilotConfig, loadConfig, loadPanelConfig, type PanelConfig } from './config.js';
 import { createJevClient } from './jev.js';
 import { describeSkillChange, formatState } from './format.js';
+import { Panel } from './panel/server.js';
 import { newScenarioLines } from './scenario.js';
 import { describeTestkitChange } from './testkit.js';
 import { watchState } from './watcher.js';
@@ -14,9 +15,13 @@ function main() {
   const auto = !process.argv.slice(2).includes('--watch');
   let config;
   let autoConfig;
+  let panelConfig: PanelConfig | undefined;
   try {
     config = loadConfig();
-    if (auto) autoConfig = loadAutopilotConfig();
+    if (auto) {
+      autoConfig = loadAutopilotConfig();
+      panelConfig = loadPanelConfig();
+    }
   } catch (err) {
     if (err instanceof ConfigError) {
       console.error(`[bridge] ${err.message}`);
@@ -28,12 +33,25 @@ function main() {
   console.log(`[bridge] watching ${config.stateFile}${config.usePolling ? ` (polling every ${config.pollIntervalMs} ms)` : ''}`);
   console.log('[bridge] waiting for the JevPlays mod to write state; load a game with the mod enabled.');
   let autopilot: Autopilot | null = null;
+  let panel: Panel | null = null;
   if (autoConfig) {
+    if (panelConfig?.enabled) {
+      // M4: the panel only listens and shows; whatever happens to it, the loop below goes on.
+      const p = new Panel({ port: panelConfig.port, model: autoConfig.model });
+      panel = p;
+      void p.start().then((ok) => {
+        if (ok) console.log(`[panel] spectator panel on ${p.url} (127.0.0.1 only; add it to OBS as a browser source)`);
+        else console.log('[panel] the bridge goes on without the panel');
+      });
+    } else {
+      console.log('[panel] off (PANEL=off)');
+    }
     autopilot = new Autopilot({
       client: createJevClient({ apiKey: autoConfig.apiKey, model: autoConfig.model, timeoutMs: autoConfig.settings.timeoutMs }),
       actionFile: config.actionFile,
       logFile: autoConfig.logFile,
       settings: autoConfig.settings,
+      onRecord: (record) => panel?.onDecision(record),
     });
     autopilot.start();
     const st = autoConfig.settings;
@@ -66,6 +84,7 @@ function main() {
       lastTestkit = state.testkit;
       for (const line of newScenarioLines(lastScenario, state.scenario)) console.log(line);
       lastScenario = state.scenario;
+      panel?.onState(state);
       if (autopilot) {
         autopilot.onState(state).catch((err) => console.error('[jev] loop failed:', err));
       } else {
@@ -83,7 +102,7 @@ function main() {
   });
 
   const stop = () => {
-    void Promise.all([watcher.close(), autopilot?.stop()]).then(() => {
+    void Promise.all([watcher.close(), autopilot?.stop(), panel?.close()]).then(() => {
       if (autopilot) console.log(`[bridge] stopped; ${autopilot.calls} Jev calls this run`);
       process.exit(0);
     });

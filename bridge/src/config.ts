@@ -139,3 +139,17 @@ export function loadAutopilotConfig(env: NodeJS.ProcessEnv = process.env, bridge
 function defaultBridgeDir(): string {
   return fileURLToPath(new URL('../', import.meta.url));
 }
+
+export interface PanelConfig {
+  /** False when PANEL=off. */
+  enabled: boolean;
+  port: number;
+}
+
+/** M4: the spectator panel. It runs with auto mode on 127.0.0.1:PANEL_PORT (5173) unless PANEL=off. */
+export function loadPanelConfig(env: NodeJS.ProcessEnv = process.env): PanelConfig {
+  const raw = (env.PANEL ?? 'on').trim().toLowerCase();
+  if (!['on', 'off', ''].includes(raw)) throw new ConfigError(`PANEL must be on or off, got "${env.PANEL}"`);
+  const port = numberSetting(env, 'PANEL_PORT', 5173, (n) => Number.isInteger(n) && n >= 1 && n <= 65535, 'a port from 1 to 65535');
+  return { enabled: raw !== 'off', port };
+}
