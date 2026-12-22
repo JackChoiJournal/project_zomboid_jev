@@ -1,7 +1,21 @@
 // What Jev reads: the state turned into a few plain sentences, the way a person would say it
 // ("7 zombies within 20 tiles; the nearest 3.2 tiles to the north"), not raw coordinates.
 // Kept on its own so M5 can tune the wording without touching the loop.
+import type { JevSkill } from './jev.js';
 import type { GameState } from './state.js';
+
+/** What the bridge knows that state.json does not (M5). */
+export interface DescribeContext {
+  /** Skills that failed at once a moment ago and will not be run, with the seconds left. */
+  cooling?: ReadonlyMap<JevSkill, number>;
+  /** flee commands sent in a row while zombies stayed within 20 tiles. */
+  fleesInARow?: number;
+}
+
+/** Past this distance the nearest zombie is called far away (M5: Jev fled from one at 19 tiles). */
+export const FAR_TILES = 12;
+/** From this many flees in a row Jev is told the zombies keep following. */
+export const FLEE_STREAK = 3;
 
 const DIR_WORDS: Record<string, string> = {
   N: 'north',
@@ -33,7 +47,9 @@ export function describeThreats(s: GameState): string {
     .join(', ');
   const within3 = s.threats.nearest.filter((z) => z.dist <= 3).length;
   const close = within3 > 0 ? ` ${plural(within3, 'zombie')} within 3 tiles.` : '';
-  return `Zombies: ${plural(n, 'zombie')} within 20 tiles. Nearest: ${near || 'unknown'}.${close}`;
+  const first = s.threats.nearest[0]?.dist;
+  const far = first !== undefined && first > FAR_TILES ? ` All of them are far away (more than ${FAR_TILES} tiles).` : '';
+  return `Zombies: ${plural(n, 'zombie')} within 20 tiles. Nearest: ${near || 'unknown'}.${close}${far}`;
 }
 
 export function describeWeapon(s: GameState): string {
@@ -50,8 +66,22 @@ export function describeWeapon(s: GameState): string {
   return `Weapon: ${inv.weapon} in hand${cond}${worn}.${spareText}`;
 }
 
+/** The lines only the bridge knows (M5), or none. */
+export function describeHistory(s: GameState, ctx: DescribeContext = {}): string[] {
+  const lines: string[] = [];
+  if (ctx.cooling && ctx.cooling.size > 0) {
+    const list = [...ctx.cooling].map(([skill, sec]) => `${skill} (${sec} s)`).join(', ');
+    lines.push(`Just failed at once, so it will not be run for now: ${list}.`);
+  }
+  const flees = ctx.fleesInARow ?? 0;
+  if (flees >= FLEE_STREAK && s.threats.countWithin20 > 0) {
+    lines.push(`Has fled ${flees} times in a row and the zombies are still within 20 tiles.`);
+  }
+  return lines;
+}
+
 /** Several short lines describing the state, for Jev's `state`. */
-export function describeState(s: GameState): string {
+export function describeState(s: GameState, ctx: DescribeContext = {}): string {
   const p = s.player;
   const wounds = [p.injured ? 'injured' : 'not injured', p.bitten ? 'BITTEN' : 'not bitten'].join(', ');
   const skill =
@@ -66,6 +96,7 @@ export function describeState(s: GameState): string {
     `Carrying ${plural(s.inventory.food, 'food item')} and ${plural(s.inventory.drinks, 'drink')}.`,
     `${p.indoors ? 'Indoors' : 'Outdoors'}, ${String(s.world.hour).padStart(2, '0')}:00${s.world.isNight ? ', night' : ''}. ${plural(s.world.unlootedContainersNearby, 'unsearched container')} nearby.`,
     skill,
+    ...describeHistory(s, ctx),
   ].join('\n');
 }
 

@@ -147,9 +147,10 @@
 
     $('recent-list').innerHTML = d.recent.map((r) => {
       const t = new Date(r.time).toLocaleTimeString('en-GB', { hour12: false });
-      const kept = r.reason === 'low-confidence' ? ' · 信心不足，維持' : ' · 維持';
+      const kept = r.reason === 'low-confidence' ? ' · 信心不足，維持' : r.reason === 'cooldown' ? ' · 冷卻中，維持' : ' · 維持';
+      const cool = r.reason === 'cooldown' ? '（冷卻中）' : '';
       const what = r.choice
-        ? `${NAMES[r.choice] || r.choice} ${p2(r.probability)}` + (r.to ? ` → ${NAMES[r.to] || r.to}` : kept)
+        ? `${NAMES[r.choice] || r.choice} ${p2(r.probability)}` + (r.to ? `${cool} → ${NAMES[r.to] || r.to}` : kept)
         : (r.kind === 'fallback' ? '連續失敗 → 待機' : 'Jev 沒回應');
       const cls = (r.switched ? 'switch ' : '') + (r.choice ? '' : 'err');
       return `<li class="${cls}"><span class="muted mono">${t}</span><span class="what">${esc(what)}</span><span class="muted mono">${r.latencyMs == null ? '' : r.latencyMs + ' ms'}</span></li>`;

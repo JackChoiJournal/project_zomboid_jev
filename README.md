@@ -1,10 +1,11 @@
 # Jev 玩 Project Zomboid
 
-讓 Jev 操控 Project Zomboid（Build 42，單人）裡的角色。目前是 **M4：觀戰面板**（M3 接上 Jev 之後）：
+讓 Jev 操控 Project Zomboid（Build 42，單人）裡的角色。目前是 **M5：調校**（M3 接上 Jev、M4 觀戰面板之後）：
 - Lua mod 每秒把角色狀態寫成 `state.json`；
 - bridge（`npm start`）每收到一個新的 state，就問 Jev 下一個技能是 `flee`／`fight`／`loot`／`eat`，照規則寫進 `action.txt`，每次決策記在 `bridge/logs/decisions.jsonl`（第 6 節）；
 - mod 每 250 ms 讀 `action.txt`，執行技能。用 `npm run cmd -- <技能>` 手動下指令照樣可以（第 4 節）；
 - **M4：觀戰面板**：`npm start` 同時開一個本機網頁 `http://localhost:5173`，即時顯示技能、Jev 的機率、狀態和最近的決策，可以當 OBS 的瀏覽器來源疊在遊戲上（第 8 節）。
+- **M5：調校**：剛立刻失敗的技能冷卻 30 秒（不再 eat／loot 來回互換，沒得選就 `wait`）；技能在跑時只有 state 明顯變了才問 Jev，不然 5 秒一次（殭屍逼近照樣立刻逃）；描述多說哪些技能在冷卻、連續逃了幾次、殭屍是不是都很遠（第 6 節）。
 
 | 目錄 | 內容 |
 | --- | --- |
@@ -169,12 +170,18 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
    Outdoors, 14:00. 3 unsearched containers nearby.
    Current skill: fight, running for 6 s.
    ```
+   M5 起最後可能多兩行 bridge 才知道的事，最近一個殭屍超過 12 格時 Zombies 那行也會加一句 `All of them are far away (more than 12 tiles).`：
+   ```
+   Just failed at once, so it will not be run for now: eat (28 s), loot (4 s).
+   Has fled 4 times in a row and the zombies are still within 20 tiles.
+   ```
+   第二行在連續 3 次以上逃跑、殭屍還在 20 格內時才出現（20 格內沒有殭屍就歸零）。
 3. 呼叫 Jev（`@typesafe-ai/sdk`，`jev-latest`），一次問兩個問題：
    - `skill`（Choice）：下一個技能是 `flee`、`fight`、`loot`、`eat`；
    - `danger`（Noul）：角色是不是處於立即危險。**只記錄**，給 M4 面板用，不影響決策；
 4. 決定要不要下新指令（`src/decide.ts`）：
    - 目前技能 `done` 或 `failed` → 採用 Jev 的選擇（同一個技能也會重下一次）；
-   - 例外：目前技能一開始就 `failed`（2 秒內，例如背包沒有能吃的東西、沒有武器），Jev 又選同一個 → 改下 Jev 機率第二高的技能，不然角色會一直原地失敗；
+   - **冷卻（M5）**：一開始就 `failed` 的技能（2 秒內，例如太飽吃不下、附近沒有容器、沒有武器）冷卻 `SKILL_COOLDOWN_SEC`（30）秒。Jev 選到冷卻中的技能 → 改下 Jev 機率最高、沒在冷卻、機率 ≥ `FALLBACK_MIN_PROBABILITY`（0.2）的技能；一個都沒有就下 `wait`。正在跑的技能不會為了 `wait` 被停掉；
    - 目前是 `wait`（mod 一開始就是 `wait`，它不會自己結束）→ 當作閒著，採用 Jev 的選擇；
    - Jev 選 `flee` → 一律立刻執行；
    - 目前技能還在跑 → 只有 Jev 選了**不同**的技能、而且 confidence ≥ `SWITCH_CONFIDENCE`（預設 0.6）才換；
@@ -192,7 +199,7 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 [jev] #813 hp 30% zeds 14 (2.4) Baseball Bat 15% | flee .91 fight .04 loot .03 eat .02 | danger .70 | 188 ms | flee/running kept (same)
 ```
 
-最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）、`failed-at-once`（Jev 選的技能剛剛立刻失敗，改下第二名）。
+最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）、`cooldown`（Jev 選的技能在冷卻，改下別的或 `wait`，或因此維持）。M5 以前的紀錄裡還有 `failed-at-once`（舊的「改下第二名」）。
 
 `decisions.jsonl` 每行一個 JSON：
 
@@ -217,6 +224,13 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 - **scenario 在跑**（state 的 `scenarioRunning`）：scenario 自己控制角色，不問。
 - **有人手動下了技能**（`npm run cmd -- <技能>`）：之後 `MANUAL_HOLD_SEC`（預設 30）秒不問，讓手動的技能跑完。bridge 看 `action.txt` 裡的 `seq` 是不是它自己寫的來判斷。
 - **剛下了新指令**：等 state 顯示 mod 已經換成那個技能（最多 2.5 秒），才再問。
+- **技能正在跑、state 沒什麼變（M5）**：`REASK_SEC`（5）秒才問一次，`wait` 時 `WAIT_REASK_SEC`（10）秒。下列任何一項變了就**馬上**問（仍受 500 ms 限制），所以殭屍逼近時照樣能立即逃跑：
+  - 技能名稱或狀態；
+  - 20 格內殭屍數從 0 變有（或反過來），或差 3 隻以上；
+  - 最近的殭屍跨過 3 / 6 / 10 / 20 格，或比上次問時近了 2 格以上；
+  - 血少了 5% 以上、剛受傷或被咬、手上的武器變了。
+
+  技能 `done` 或 `failed` 時照舊每個 state 都問。
 
 ### 出錯時
 
@@ -236,6 +250,10 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 | `STATE_STALE_MS` | `5000` | state 多久沒變就停止問 |
 | `MANUAL_HOLD_SEC` | `30` | 手動下技能後幾秒不問 Jev |
 | `DECISIONS_LOG` | `logs/decisions.jsonl` | 決策紀錄的位置（相對於 `bridge/`） |
+| `SKILL_COOLDOWN_SEC` | `30` | M5：一開始就失敗的技能幾秒內不再下 |
+| `FALLBACK_MIN_PROBABILITY` | `0.2` | M5：Jev 選的技能在冷卻時，替代技能最少要的機率；沒有就 `wait` |
+| `REASK_SEC` | `5` | M5：技能在跑、state 沒明顯變化時，多久再問一次 |
+| `WAIT_REASK_SEC` | `10` | M5：同上，目前是 `wait` 時 |
 
 ### 手動指令和自動模式一起用
 

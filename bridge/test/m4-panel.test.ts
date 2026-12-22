@@ -243,7 +243,7 @@ describe('Autopilot with a panel', () => {
       client: { ask: async () => answer },
       actionFile: path.join(dir, 'JevPlays', 'action.txt'),
       logFile,
-      settings: { ...DEFAULT_SETTINGS },
+      settings: { ...DEFAULT_SETTINGS, reaskMs: 500 },
       now: () => clock,
       print: (l) => lines.push(l),
       onRecord: (r) => {
