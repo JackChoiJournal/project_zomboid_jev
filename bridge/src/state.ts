@@ -41,6 +41,8 @@ export const StateSchema = z.object({
     // within 40 (tsk_43). nearestContainerTiles is how far the nearest is; absent when there is none.
     unlootedContainersNearby: z.number().int().nonnegative(),
     nearestContainerTiles: z.number().nonnegative().nullish(),
+    // tsk_44: how far the nearest clean water (sink, tap, bath, barrel) within 20 tiles is; absent when none.
+    waterSourceTiles: z.number().nonnegative().nullish(),
   }),
   // TEST ONLY: the result of the last `npm run cmd -- testkit` since the game loaded.
   testkit: z.object({ seq: z.number().int().positive(), result: z.string() }).nullish(),

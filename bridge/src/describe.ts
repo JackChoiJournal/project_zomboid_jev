@@ -31,12 +31,52 @@ const DIR_WORDS: Record<string, string> = {
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** A 0-1 need as a word, so Jev does not have to guess what 0.35 hunger means. */
-function level(v: number): string {
-  if (v >= 0.75) return 'very high';
-  if (v >= 0.5) return 'high';
-  if (v >= 0.25) return 'some';
-  return 'low';
+/** The game's hunger and thirst icons (MoodleStat in the B42 jar): shown above these values. */
+export const HUNGER_LEVELS = [
+  [0.7, 'starving'],
+  [0.45, 'very hungry'],
+  [0.25, 'hungry'],
+  [0.15, 'peckish'],
+] as const;
+export const THIRST_LEVELS = [
+  [0.84, 'dying of thirst'],
+  [0.7, 'parched'],
+  [0.25, 'thirsty'],
+  [0.12, 'slightly thirsty'],
+] as const;
+/** From here hunger or thirst is a need (the game's second icon level, "Hungry" / "Thirsty"). */
+export const NEED_LEVEL = 0.25;
+/** Thirst above this makes clean water worth walking to (the first thirst icon); eat does so. */
+export const THIRST_DRINK_MIN = 0.12;
+
+function levelWord(v: number, levels: readonly (readonly [number, string])[], none: string): string {
+  for (const [at, word] of levels) if (v > at) return word;
+  return none;
+}
+
+/** Hunger and thirst as the game shows them, and what the survivor has for them (tsk_44). */
+export function describeNeeds(s: GameState): string[] {
+  const p = s.player;
+  const lines = [
+    `Hunger ${pct(p.hunger)} (${levelWord(p.hunger, HUNGER_LEVELS, 'not hungry')}), thirst ${pct(p.thirst)} (${levelWord(p.thirst, THIRST_LEVELS, 'not thirsty')}), tiredness ${pct(p.fatigue)}, panic ${pct(p.panic)}.`,
+    `Carrying ${plural(s.inventory.food, 'food item')} and ${plural(s.inventory.drinks, 'drink')}.`,
+  ];
+  const lacks: string[] = [];
+  if (p.hunger > NEED_LEVEL && s.inventory.food === 0) lacks.push('hungry and carrying no food');
+  if (p.thirst > NEED_LEVEL && s.inventory.drinks === 0) lacks.push('thirsty and carrying no drink');
+  if (lacks.length > 0) {
+    const text = lacks.join('; ');
+    lines.push(`${text[0]!.toUpperCase()}${text.slice(1)}.`);
+  }
+  if (p.thirst > THIRST_DRINK_MIN && s.inventory.drinks === 0) {
+    const w = s.world.waterSourceTiles;
+    lines.push(
+      w == null
+        ? 'No clean water (sink, tap, bath or barrel) within 20 tiles.'
+        : `Clean water (sink, tap, bath or barrel) ${Math.round(w)} ${Math.round(w) === 1 ? 'tile' : 'tiles'} away; eat drinks from it.`,
+    );
+  }
+  return lines;
 }
 
 export function describeThreats(s: GameState): string {
@@ -92,8 +132,7 @@ export function describeState(s: GameState, ctx: DescribeContext = {}): string {
     `Health: ${pct(p.health)} (${wounds}).`,
     describeThreats(s),
     describeWeapon(s),
-    `Hunger ${level(p.hunger)} (${pct(p.hunger)}), thirst ${level(p.thirst)} (${pct(p.thirst)}), tiredness ${pct(p.fatigue)}, panic ${pct(p.panic)}.`,
-    `Carrying ${plural(s.inventory.food, 'food item')} and ${plural(s.inventory.drinks, 'drink')}.`,
+    ...describeNeeds(s),
     `${p.indoors ? 'Indoors' : 'Outdoors'}, ${String(s.world.hour).padStart(2, '0')}:00${s.world.isNight ? ', night' : ''}. ${describeContainers(s)}`,
     skill,
     ...describeHistory(s, ctx),
@@ -127,6 +166,7 @@ export function stateSummary(s: GameState) {
     drinks: s.inventory.drinks,
     containers: s.world.unlootedContainersNearby,
     nearestContainer: s.world.nearestContainerTiles ?? null,
+    water: s.world.waterSourceTiles ?? null,
     skill: `${s.skill.name}/${s.skill.status}`,
   };
 }

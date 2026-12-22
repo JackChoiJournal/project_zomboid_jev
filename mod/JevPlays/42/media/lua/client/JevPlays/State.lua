@@ -17,12 +17,19 @@ local CONTAINER_FAR_RADIUS = 40
 local CONTAINER_FAR_EVERY_MS = 5000
 State.CONTAINER_RADIUS = CONTAINER_RADIUS
 State.CONTAINER_FAR_RADIUS = CONTAINER_FAR_RADIUS
+-- eat drinks from clean water (sink, tap, bath, rain barrel...) this near when there is no drink
+-- in the bag (tsk_44); state.json gives the nearest, scanned at most every WATER_EVERY_MS.
+local WATER_RADIUS = 20
+local WATER_EVERY_MS = 5000
+State.WATER_RADIUS = WATER_RADIUS
 
 -- Containers the loot skill has finished, keyed by "x,y,z,index". Filled from M2 on.
 State.lootedContainers = State.lootedContainers or {}
 -- Containers loot could not reach this session (Skills.unreachable is this same table): not
 -- counted and not walked at again.
 State.unreachableContainers = State.unreachableContainers or {}
+-- Water sources eat could not walk to this session, keyed by "x,y,z,objectIndex".
+State.unreachableWater = State.unreachableWater or {}
 
 -- Last error per section, so the log is not spammed every second.
 local lastErrors = {}
@@ -288,6 +295,57 @@ local function countContainers(player)
     return { count = farCount.count, nearest = farCount.nearest }
 end
 
+local function isCleanWater(obj, sq)
+    local ok, yes = pcall(function()
+        if sq:getFloor() == obj then return false end -- puddles and rivers are floor tiles
+        return obj:hasWater() and not obj:isTaintedWater()
+    end)
+    return ok and yes == true
+end
+
+--- Clean water the player could drink from within radius on the player's floor, nearest first.
+-- Each entry: { object, square, key, dist }.
+function State.findWater(player, radius)
+    radius = radius or WATER_RADIUS
+    local cell = getCell()
+    local px, py, pz = math.floor(player:getX()), math.floor(player:getY()), math.floor(player:getZ())
+    local found = {}
+    for x = px - radius, px + radius do
+        for y = py - radius, py + radius do
+            local sq = cell:getGridSquare(x, y, pz)
+            if sq then
+                local objects = sq:getObjects()
+                for i = 0, objects:size() - 1 do
+                    local obj = objects:get(i)
+                    local key = x .. ',' .. y .. ',' .. pz .. ',' .. i
+                    if not State.unreachableWater[key] and isCleanWater(obj, sq) then
+                        local dx, dy = x + 0.5 - player:getX(), y + 0.5 - player:getY()
+                        found[#found + 1] = { object = obj, square = sq, key = key, dist = math.sqrt(dx * dx + dy * dy) }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.dist < b.dist end)
+    return found
+end
+
+-- The last water scan, reused for WATER_EVERY_MS: { atMs, nearest }.
+local waterScan = nil
+
+local function nearestWater(player)
+    local now = nowMs()
+    if not waterScan or now - waterScan.atMs >= WATER_EVERY_MS then
+        local w = State.findWater(player)
+        waterScan = { atMs = now, nearest = w[1] and w[1].dist or nil }
+    end
+    return waterScan.nearest
+end
+
+function State.forgetWater()
+    waterScan = nil
+end
+
 --- Forget the cached wide count (after loot finished or gave up on a container).
 function State.forgetContainerCount()
     farCount = nil
@@ -301,6 +359,10 @@ local function readWorld(player)
         isNight = gt:isNight(),
         unlootedContainersNearby = containers.count,
         nearestContainerTiles = containers.nearest and math.floor(containers.nearest * 10 + 0.5) / 10 or nil,
+        waterSourceTiles = section('water', function()
+            local d = nearestWater(player)
+            return d and math.floor(d * 10 + 0.5) / 10 or nil
+        end, nil),
     }
 end
 

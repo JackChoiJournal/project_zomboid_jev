@@ -13,6 +13,7 @@
 //   - the current skill is still running       -> switch only to a different skill, and only when
 //                                                 Jev's confidence in it is at least the threshold;
 //                                                 a running skill is never stopped for wait.
+import { THIRST_DRINK_MIN } from './describe.js';
 import type { Skill } from './action.js';
 import { JEV_SKILLS, type JevAnswer, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
@@ -45,7 +46,9 @@ export function unusableSkills(s: GameState): Set<JevSkill> {
     out.add('fight');
   }
   if (s.world.unlootedContainersNearby === 0) out.add('loot');
-  if (s.inventory.food + s.inventory.drinks === 0) out.add('eat');
+  // tsk_44: with nothing carried, eat still drinks from clean water near by when thirsty.
+  const water = s.world.waterSourceTiles != null && s.player.thirst > THIRST_DRINK_MIN;
+  if (s.inventory.food + s.inventory.drinks === 0 && !water) out.add('eat');
   return out;
 }
 

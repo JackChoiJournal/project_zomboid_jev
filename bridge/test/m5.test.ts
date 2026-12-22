@@ -9,7 +9,7 @@ import { Autopilot, DEFAULT_SETTINGS, type DecisionRecord } from '../src/autopil
 import { clearChange } from '../src/change.js';
 import { decide, unusableSkills } from '../src/decide.js';
 import { loadAutopilotConfig } from '../src/config.js';
-import { describeContainers, describeState, describeThreats } from '../src/describe.js';
+import { describeContainers, describeNeeds, describeState, describeThreats } from '../src/describe.js';
 import { JEV_SKILLS, type JevAnswer, type JevSkill } from '../src/jev.js';
 import { StateSchema, type GameState } from '../src/state.js';
 import { sampleState } from './fixtures.js';
@@ -109,6 +109,40 @@ describe('containers up to 40 tiles off (tsk_43)', () => {
     expect(describeContainers(at(0, null))).toBe('No unsearched container within 40 tiles.');
     expect(unusableSkills(at(0, null)).has('loot')).toBe(true);
     expect(describeState(at(2, 25.4))).toContain('Outdoors, 21:00, night. No unsearched container within 8 tiles;');
+  });
+});
+
+describe('hunger, thirst and water (tsk_44)', () => {
+  const st = (hunger: number, thirst: number, food: number, drinks: number, water: number | null = null) => {
+    const s = makeState(1, { player: { hunger, thirst }, inventory: { food, drinks } });
+    return StateSchema.parse({ ...s, world: { ...s.world, waterSourceTiles: water } });
+  };
+
+  it('uses the game icon words and says when nothing is carried for the need', () => {
+    // Jack's run: hunger 45%, thirst 53%, nothing carried, no water near
+    expect(describeNeeds(st(0.45, 0.53, 0, 0))).toEqual([
+      'Hunger 45% (hungry), thirst 53% (thirsty), tiredness 40%, panic 60%.',
+      'Carrying 0 food items and 0 drinks.',
+      'Hungry and carrying no food; thirsty and carrying no drink.',
+      'No clean water (sink, tap, bath or barrel) within 20 tiles.',
+    ]);
+    expect(describeNeeds(st(0.75, 0.05, 2, 0))).toEqual([
+      'Hunger 75% (starving), thirst 5% (not thirsty), tiredness 40%, panic 60%.',
+      'Carrying 2 food items and 0 drinks.',
+    ]);
+    expect(describeNeeds(st(0.1, 0.3, 0, 0, 5.6))).toEqual([
+      'Hunger 10% (not hungry), thirst 30% (thirsty), tiredness 40%, panic 60%.',
+      'Carrying 0 food items and 0 drinks.',
+      'Thirsty and carrying no drink.',
+      'Clean water (sink, tap, bath or barrel) 6 tiles away; eat drinks from it.',
+    ]);
+    expect(describeState(st(0.5, 0.3, 0, 1))).toContain('Hunger 50% (very hungry), thirst 30% (thirsty)');
+  });
+
+  it('eat is usable with nothing carried when thirsty and clean water is near', () => {
+    expect(unusableSkills(st(0.1, 0.3, 0, 0, 6)).has('eat')).toBe(false);
+    expect(unusableSkills(st(0.1, 0.3, 0, 0, null)).has('eat')).toBe(true);
+    expect(unusableSkills(st(0.5, 0.1, 0, 0, 6)).has('eat')).toBe(true); // water only helps thirst
   });
 });
 

@@ -3762,3 +3762,135 @@ describe('loot looks farther when no container is within 8 tiles (tsk_43)', () =
     expect(out).toEqual({ status: 'failed', reason: 'no reachable container within 40 tiles', count: 0, same: true });
   });
 });
+
+describe('hungry or thirsty: loot goes for food first, eat drinks from clean water (tsk_44)', () => {
+  // CONTAINERS["x,y"] = { type, room, explored, items }; WATER["x,y"] = { tainted }.
+  const WORLD = String.raw`
+    CONTAINERS, WATER = {}, {}
+    NEEDS = { hunger = 0.5, thirst = 0.1 }
+    function PLAYER:getStats()
+      return { get = function(_, e) if e == CharacterStat.HUNGER then return NEEDS.hunger end return NEEDS.thirst end }
+    end
+    function getCell()
+      return {
+        getZombieList = function() return LIST(ZOMBIES) end,
+        getGridSquare = function(_, x, y)
+          local s = SQUARE(x, y)
+          local c, w = CONTAINERS[x .. ',' .. y], WATER[x .. ',' .. y]
+          function s:DistToProper(o) local dx, dy = self.x - o.x, self.y - o.y; return math.sqrt(dx * dx + dy * dy) end
+          function s:getFloor() return nil end
+          function s:getRoom() return c and c.room and { getName = function() return c.room end } or nil end
+          function s:getObjects()
+            local objs = {}
+            if c then
+              local box = {
+                isExplored = function() return c.explored == true end,   -- never opened unless said
+                setExplored = function() end,
+                getItems = function() return LIST(c.items or {}) end,
+                getType = function() return c.type or 'crate' end,
+              }
+              objs[#objs + 1] = { getContainerCount = function() return 1 end, getContainerByIndex = function() return box end }
+            end
+            if w then
+              objs[#objs + 1] = { getContainerCount = function() return 0 end, square = s,
+                hasWater = function() return true end, isTaintedWater = function() return w.tainted == true end,
+                getSquare = function(o) return o.square end }
+            end
+            return LIST(objs)
+          end
+          return s
+        end,
+      }
+    end
+    function PLAYER:getCurrentSquare() return SQUARE(math.floor(self.x), math.floor(self.y)) end
+    AdjacentFreeTileFinder = { Find = function(sq) return SQUARE(sq.x - 1, sq.y) end }
+    getGameTime = function() return { getHour = function() return 12 end, isNight = function() return false end } end
+    function FOOD(name) return { name = name, IsFood = function() return true end, getHungChange = function() return -10 end,
+      getThirstChange = function() return 0 end } end
+    local State = require('JevPlays/State')
+    local Skills = require('JevPlays/Skills')
+  `;
+
+  it('hungry: a fridge 6 tiles off goes before a crate 3 tiles off; not hungry: the crate', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['103,100'] = { type = 'crate' }
+      CONTAINERS['106,100'] = { type = 'fridge' }
+      local hungry = Skills.start('loot', PLAYER, 0, 1).target.square.x
+      NEEDS.hunger = 0.1
+      local fed = Skills.start('loot', PLAYER, 0, 2).target.square.x
+      NEEDS.thirst = 0.3
+      CONTAINERS['106,100'] = { type = 'counter', room = 'kitchen' }
+      local thirsty = Skills.start('loot', PLAYER, 0, 3).target.square.x
+      return { hungry = hungry, fed = fed, thirsty = thirsty }
+    `);
+    expect(out).toEqual({ hungry: 106, fed: 103, thirsty: 106 });
+  });
+
+  it('loot moves food and drinks before weapons', () => {
+    const out = runLua(`
+      ${WORLD}
+      CONTAINERS['101,100'] = { explored = true, items = { BAT(), FOOD('Apple'), BAT(), FOOD('Bread') } }
+      local getInv = PLAYER.getInventory
+      function PLAYER:getInventory() local inv = getInv(self); inv.hasRoomFor = function() return true end; return inv end
+      ISInventoryTransferUtil = { newInventoryTransferAction = function(_, item) return { item = item } end }
+      isMeleeWeapon = nil
+      local run = Skills.start('loot', PLAYER, 0, 1)
+      Skills.update(run, PLAYER, 100)
+      local order = {}
+      for i, a in ipairs(run.transfers or {}) do order[i] = a.item.name or a.item:getDisplayName() end
+      return order
+    `);
+    expect(out).toEqual(['Apple', 'Bread', 'Bat', 'Bat']);
+  });
+
+  it('state.json gives the nearest clean water; tainted water and water past 20 tiles do not count', () => {
+    const out = runLua(`
+      ${WORLD}
+      WATER['104,100'] = { tainted = true }
+      WATER['130,100'] = {}
+      local none = State.build(PLAYER, {}).world.waterSourceTiles
+      State.forgetWater()
+      WATER['106,100'] = {}
+      return { none = none or 'nil', near = State.build(PLAYER, {}).world.waterSourceTiles }
+    `);
+    expect(out).toEqual({ none: 'nil', near: 6 });
+  });
+
+  it('thirsty with no drink: eat walks to the water and drinks there; not thirsty: nothing to eat or drink', () => {
+    const out = runLua(`
+      ${WORLD}
+      WATER['106,100'] = {}
+      luautils.walkAdjObject = function(p, o) WALKED_TO = o:getSquare().x; return true end
+      ISTakeWaterAction = { new = function(_, p, item, obj, tainted) return { __class = 'ISTakeWaterAction', obj = obj,
+        isStarted = function() return true end } end }
+      NEEDS.hunger, NEEDS.thirst = 0.1, 0.3
+      local run = Skills.start('eat', PLAYER, 0, 1)
+      local queuedTake = QUEUE()[1] and QUEUE()[1].__class
+      FINISH_QUEUE()
+      local drank = { status = run.status, walked = WALKED_TO, queued = queuedTake, log = LOG[#LOG] }
+      NEEDS.thirst = 0.05
+      local dry = Skills.start('eat', PLAYER, 0, 2)
+      return { drank = drank, dry = { status = dry.status, reason = dry.reason } }
+    `);
+    expect(out).toEqual({
+      drank: { status: 'running', walked: 106, queued: 'ISTakeWaterAction', log: '[JevPlays] eat: drink from a water source 6.0 tiles away' },
+      dry: { status: 'failed', reason: 'nothing to eat or drink' },
+    });
+  });
+
+  it('a water source it could not walk to fails eat and is not counted again', () => {
+    const out = runLua(`
+      ${WORLD}
+      WATER['106,100'] = {}
+      luautils.walkAdjObject = function() return true end
+      ISTakeWaterAction = { new = function() return { isStarted = function() return false end } end }
+      NEEDS.hunger, NEEDS.thirst = 0.1, 0.3
+      local run = Skills.start('eat', PLAYER, 0, 1)
+      FINISH_QUEUE()                    -- the walk found no path: the queue emptied before drinking
+      Skills.update(run, PLAYER, 500)
+      return { status = run.status, reason = run.reason, water = State.build(PLAYER, {}).world.waterSourceTiles or 'nil' }
+    `);
+    expect(out).toEqual({ status: 'failed', reason: 'could not reach the water source', water: 'nil' });
+  });
+});

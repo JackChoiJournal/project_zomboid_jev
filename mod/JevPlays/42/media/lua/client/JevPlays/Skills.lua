@@ -1598,6 +1598,47 @@ end
 
 local loot = {}
 
+-- When hungry or thirsty (the game's "Hungry"/"Thirsty" icons, above 0.25), loot goes to a fridge,
+-- freezer or a container in a kitchen or food shop first: it counts as this many tiles nearer (tsk_44).
+Skills.LOOT_NEED_MIN = 0.25
+Skills.LOOT_FOOD_BONUS = 10
+local FOOD_CONTAINER_TYPES = { fridge = true, freezer = true }
+local FOOD_ROOM_WORDS = { 'kitchen', 'grocer', 'gigamart', 'restaurant', 'diner', 'cafe', 'bakery', 'pizza', 'burger', 'spiffo' }
+
+local function isFoodPlace(c)
+    local ok, kind = pcall(function() return c.container:getType() end)
+    if ok and kind and FOOD_CONTAINER_TYPES[string.lower(kind)] then return true end
+    local okR, name = pcall(function()
+        local room = c.square:getRoom()
+        return room and room:getName()
+    end)
+    if okR and name then
+        name = string.lower(name)
+        for _, w in ipairs(FOOD_ROOM_WORDS) do
+            if string.find(name, w, 1, true) then return true end
+        end
+    end
+    return false
+end
+Skills.isFoodPlace = isFoodPlace
+
+--- Candidates in the order loot tries them: nearest first, but when hungry or thirsty a food
+-- place counts as LOOT_FOOD_BONUS tiles nearer.
+local function lootOrder(player, candidates)
+    local hunger, thirst = State.needs(player)
+    if math.max(hunger, thirst) <= Skills.LOOT_NEED_MIN then return candidates, false end
+    for _, c in ipairs(candidates) do
+        c.food = isFoodPlace(c)
+        c.score = c.dist - (c.food and Skills.LOOT_FOOD_BONUS or 0)
+    end
+    table.sort(candidates, function(a, b) return a.score < b.score end)
+    return candidates, true
+end
+
+local function isFoodOrDrink(item)
+    return State.isFood(item) or State.isDrink(item)
+end
+
 local function isWanted(item)
     if State.isFood(item) or State.isDrink(item) then return true end
     local ok, yes = pcall(isMeleeWeapon, item)
@@ -1610,7 +1651,7 @@ function Skills.lootTimeoutMs(dist)
 end
 
 function loot.start(run, player)
-    local candidates = State.findLootTargets(player)
+    local candidates, hungry = lootOrder(player, State.findLootTargets(player))
     local tried = 0
     for i = 1, #candidates do
         local c = candidates[i]
@@ -1627,6 +1668,10 @@ function loot.start(run, player)
                 run.timeoutMs = Skills.lootTimeoutMs(c.dist)
                 run.walk = ISWalkToTimedAction:new(player, adjacent)
                 ISTimedActionQueue.add(run.walk)
+                if hungry and c.food then
+                    log(string.format('loot: hungry or thirsty; going to a %s %.1f tiles away first',
+                        tostring(c.container:getType()), c.dist))
+                end
                 if c.dist > State.CONTAINER_RADIUS then
                     log(string.format('loot: nothing within %d tiles; walking to a container %.1f tiles away (timeout %d s)',
                         State.CONTAINER_RADIUS, c.dist, math.floor(run.timeoutMs / 1000)))
@@ -1650,10 +1695,16 @@ local function takeItems(run, player)
     local inv = player:getInventory()
     local items = container:getItems()
     local wanted = {}
+    local later = {}
     for i = 0, items:size() - 1 do
         local item = items:get(i)
-        if isWanted(item) then wanted[#wanted + 1] = item end
+        if isWanted(item) then
+            -- food and drinks first, then weapons (the bag may fill up)
+            local okF, first = pcall(isFoodOrDrink, item)
+            if okF and first then wanted[#wanted + 1] = item else later[#later + 1] = item end
+        end
     end
+    for _, item in ipairs(later) do wanted[#wanted + 1] = item end
     run.transfers = {}
     for _, item in ipairs(wanted) do
         if inv:hasRoomFor(player, item) then
@@ -1691,8 +1742,9 @@ function loot.update(run, player)
 end
 
 ----------------------------------------------------------------------------------------------
--- eat: drink when thirsty, otherwise eat the food that lowers hunger most.
--- Ends: the action finishes, or fails when there is nothing to eat or drink.
+-- eat: drink when thirsty, otherwise eat the food that lowers hunger most. With no drink in the bag
+-- and thirst over THIRST_DRINK_MIN, walk to clean water within State.WATER_RADIUS and drink there.
+-- Ends: the action finishes, or fails when there is nothing to eat or drink (or the water cannot be reached).
 
 local eat = {}
 
@@ -1723,12 +1775,37 @@ local function drinkAction(player, item, thirst)
     return ISDrinkFluidAction:new(player, item, percent)
 end
 
+-- Thirst above this (the game's first thirst icon, MoodleStat.THIRST) makes a water source worth
+-- walking to when there is no drink in the bag (tsk_44).
+Skills.THIRST_DRINK_MIN = 0.12
+
+--- Walk next to the water source and drink until not thirsty, as the game's Drink menu does
+-- (ISWorldObjectContextMenu.onDrink).
+local function drinkFromWater(run, player, water)
+    if not luautils.walkAdjObject(player, water.object, true, true) then return false end
+    run.action = ISTakeWaterAction:new(player, nil, water.object, water.object:isTaintedWater())
+    ISTimedActionQueue.add(run.action)
+    run.water = water
+    return true
+end
+
 function eat.start(run, player)
     local hunger, thirst = State.needs(player)
     local drink = player:getInventory():getFirstEvalRecurse(State.isDrink)
     local food = bestFood(player)
+    local wantDrink = thirst >= hunger or not food
+    if not drink and wantDrink and thirst > Skills.THIRST_DRINK_MIN then
+        for _, water in ipairs(State.findWater(player)) do
+            if drinkFromWater(run, player, water) then
+                run.kind, run.itemName = 'drink', 'water'
+                log(string.format('eat: drink from a water source %.1f tiles away', water.dist))
+                return nil
+            end
+            State.unreachableWater[water.key] = true
+        end
+    end
     local item, kind
-    if drink and (thirst >= hunger or not food) then
+    if drink and wantDrink then
         item, kind = drink, 'drink'
     elseif food then
         item, kind = food, 'eat'
@@ -1754,7 +1831,13 @@ function eat.update(run)
     if run.started then
         return 'done', run.kind .. ' finished'
     end
-    -- Dropped from the queue before it began, e.g. too full to eat (ISEatFoodAction:isValidStart).
+    -- Dropped from the queue before it began, e.g. too full to eat (ISEatFoodAction:isValidStart),
+    -- or the walk to the water source found no path.
+    if run.water then
+        State.unreachableWater[run.water.key] = true
+        State.forgetWater()
+        return 'failed', 'could not reach the water source'
+    end
     return 'failed', run.kind .. ' did not start'
 end
 
