@@ -48,6 +48,8 @@ export interface AutopilotDeps {
   settings: AutopilotSettings;
   now?: () => number;
   print?: (line: string) => void;
+  /** Called with every record after it is logged (M4: the spectator panel). Its errors are caught. */
+  onRecord?: (record: DecisionRecord) => void;
 }
 
 /** One line of decisions.jsonl. */
@@ -290,6 +292,11 @@ export class Autopilot {
       failuresInARow: this.failures,
     };
     this.print(formatDecisionLine(line));
+    try {
+      this.deps.onRecord?.(line);
+    } catch (err) {
+      this.print(`[jev] onRecord failed: ${(err as Error).message}`);
+    }
     try {
       await mkdir(path.dirname(this.deps.logFile), { recursive: true });
       await appendFile(this.deps.logFile, JSON.stringify(line) + '\n', 'utf8');

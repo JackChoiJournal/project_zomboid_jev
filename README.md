@@ -1,9 +1,10 @@
 # Jev 玩 Project Zomboid
 
-讓 Jev 操控 Project Zomboid（Build 42，單人）裡的角色。目前是 **M3：接上 Jev**：
+讓 Jev 操控 Project Zomboid（Build 42，單人）裡的角色。目前是 **M4：觀戰面板**（M3 接上 Jev 之後）：
 - Lua mod 每秒把角色狀態寫成 `state.json`；
 - bridge（`npm start`）每收到一個新的 state，就問 Jev 下一個技能是 `flee`／`fight`／`loot`／`eat`，照規則寫進 `action.txt`，每次決策記在 `bridge/logs/decisions.jsonl`（第 6 節）；
-- mod 每 250 ms 讀 `action.txt`，執行技能。用 `npm run cmd -- <技能>` 手動下指令照樣可以（第 4 節）。
+- mod 每 250 ms 讀 `action.txt`，執行技能。用 `npm run cmd -- <技能>` 手動下指令照樣可以（第 4 節）；
+- **M4：觀戰面板**：`npm start` 同時開一個本機網頁 `http://localhost:5173`，即時顯示技能、Jev 的機率、狀態和最近的決策，可以當 OBS 的瀏覽器來源疊在遊戲上（第 8 節）。
 
 | 目錄 | 內容 |
 | --- | --- |
@@ -268,6 +269,64 @@ npm run cmd -- horde 15
 
 結果看 `bridge/logs/decisions.jsonl` 和 `console.txt`。
 
+## 8. 觀戰面板（M4）
+
+`npm start`（自動模式）同時開觀戰面板，終端機會印：
+
+```
+[panel] spectator panel on http://localhost:5173 (127.0.0.1 only; add it to OBS as a browser source)
+```
+
+![觀戰面板（假資料）](docs/m4-panel.png)
+
+| 區塊 | 內容 |
+| --- | --- |
+| 目前技能 | 技能、狀態（執行中／完成／失敗）、已執行秒數。右上角 `● 即時` 表示連著 bridge；斷了會每秒自己重連 |
+| Jev 的選擇機率 | 最新一次回答的四個技能機率長條，`◀` 是 Jev 選的那個。Jev 沒回答時保留上一次的 |
+| 立即危險 | Noul 問題「是否處於立即危險」的機率（M3 的 `danger`），只顯示，不影響決策 |
+| 角色狀態 | 血量、飢餓、口渴、20 格內殭屍數。血量低於 40%、殭屍 5 隻以上變紅 |
+| 最近 10 筆決策 | 新的在上面：時間、Jev 選的技能和它的機率、`→ 新技能`（寫了 `action.txt`）或「維持」「信心不足，維持」；**黃底加 ⇄ 的是真的換了技能**（同一個技能結束後重下不算）。Jev 沒回應的那次是紅字 |
+| 最下面 | 最新一次 Jev 延遲、這次 `npm start` 以來的呼叫次數（括號是失敗次數）、估算費用 |
+
+- 估算費用 = 累計輸入 token × 0.042 美金／百萬 token，輸出免費（計畫文件的價格）。token 數用 Jev 回傳的 `usage.input_tokens`。重開 bridge 從 0 算起。
+- 長期目標和理由（why）是 M6 的，現在那個位置是空的、不顯示。
+- 面板只聽 `127.0.0.1`，別台電腦連不到。bridge 在 WSL 跑時，Windows 上的瀏覽器和 OBS 用 `http://localhost:5173` 連得到（WSL 會轉送 localhost）。
+- 面板掛了不影響主迴圈：port 被占用、面板出錯，終端機印一行 `[panel] ...`，bridge 照樣問 Jev、寫 `action.txt`。
+- `npm run watch` 不開面板。
+
+### 用 OBS 疊在遊戲上（驗收 M4）
+
+1. 照第 7 節開遊戲、跑 `npm start`，確認終端機有上面那行 `[panel] spectator panel on http://localhost:5173`。
+2. OBS 裡已經有遊戲的來源（「遊戲擷取」或「視窗擷取」）。在下方「來源」面板按 **＋** → **瀏覽器**（Browser）→「新建」，名稱打 `Jev 面板` → **確定**。
+3. 屬性視窗：
+   - **URL**：`http://localhost:5173`
+   - **寬度** `480`、**高度** `1000`
+   - 「自訂 CSS」保留 OBS 預設那行（`body { background-color: rgba(0, 0, 0, 0); ... }`）就好，面板本身就是透明背景
+   - 其他不用改 → **確定**
+4. 在「來源」清單裡把 `Jev 面板` 拖到遊戲來源**上面**（越上面越前面）。
+5. 在預覽畫面把面板拖到角落（建議右上或左側，不要蓋住角色）。1080p 畫面用原尺寸；1440p 以上拉紅框的角放大到約 130%。
+6. 該看到：每秒秒數會跳、Jev 每次回答長條會動、換技能時最近決策多一行黃底 ⇄。看得清楚就算驗收過。
+
+改過面板程式後，在來源上按右鍵 → **屬性** → **重新整理目前頁面的快取**。
+
+沒有 OBS 的話，用瀏覽器直接開 `http://localhost:5173` 也可以看（背景是瀏覽器的白底或黑底）。
+
+### 不開遊戲先看面板
+
+```bash
+cd bridge
+npm run panel:demo     # 假資料，每秒一筆決策，循環播放；Ctrl+C 停
+```
+
+它也用 5173：先停掉 bridge，或 `PANEL_PORT=5174 npm run panel:demo` 再到 OBS 填 `http://localhost:5174`。
+
+### 設定（`bridge/.env`）
+
+| 名稱 | 預設 | 說明 |
+| --- | --- | --- |
+| `PANEL` | `on` | `off` 就不開面板 |
+| `PANEL_PORT` | `5173` | 面板的 port |
+
 ## 測試用：把武器放進背包（testkit）
 
 **只給測試用。** testkit 不是技能：它不在技能清單裡，之後接 Jev 時 Jev 也選不到，只能從 bridge 的指令下。
@@ -353,4 +412,6 @@ npm run cmd -- scenario flee 5    # 同一個情境連跑 5 次（1 到 20），
 cd bridge
 npm test          # vitest：bridge + 用 fengari 跑 mod 的 Lua（Json、Action、Skills、Main）；Jev 用假的 client，不打 API
 npm run typecheck
+npm run panel:shot   # 用假資料開面板、Playwright（Chromium）截圖到 docs/m4-panel.png，檢查透明背景和每個區塊
+                     # 第一次要先 npx playwright install chromium
 ```

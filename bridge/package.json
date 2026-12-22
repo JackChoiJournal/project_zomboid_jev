@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Reads Project Zomboid state written by the JevPlays mod and sends it commands (M3: asks Jev which skill to run; M2 manual commands still work).",
+  "description": "Reads Project Zomboid state written by the JevPlays mod and sends it commands (M3: asks Jev which skill to run; M4: spectator panel on localhost:5173).",
   "engines": {
     "node": ">=22"
   },
@@ -15,17 +15,24 @@
     "deploy": "tsx src/deploy.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "smoke": "tsx src/smoke.ts"
+    "smoke": "tsx src/smoke.ts",
+    "panel:demo": "tsx src/panel/demo.ts",
+    "panel:shot": "tsx src/panel/screenshot.ts"
   },
   "dependencies": {
+    "@hono/node-server": "^2.1.13",
     "@typesafe-ai/sdk": "^0.7.0",
     "chokidar": "^6.0.1",
     "dotenv": "^18.0.10",
+    "hono": "^5.0.4",
+    "ws": "^8.23.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
     "fengari": "^0.1.5",
+    "playwright": "^1.66.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
