@@ -31,6 +31,8 @@ export async function takePanelScreenshot(file: string): Promise<ShotResult> {
 
     browser = await chromium.launch({ timeout: 30_000 });
     const page = await browser.newPage({ viewport: { width: 480, height: 1000 }, deviceScaleFactor: 1 });
+    // Look like OBS's browser source: the page keeps its transparent background only there.
+    await page.addInitScript(() => { (window as unknown as { obsstudio: object }).obsstudio = {}; });
     await page.goto(panel.url!, { timeout: 10_000 });
     await page.waitForFunction(() => document.querySelectorAll('#recent-list li').length === 10, null, { timeout: 10_000 });
     // Let the bar transitions (.25 s) finish before the picture.

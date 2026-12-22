@@ -129,6 +129,12 @@ export function loadAutopilotConfig(env: NodeJS.ProcessEnv = process.env, bridge
     maxFailures: numberSetting(env, 'JEV_MAX_FAILURES', d.maxFailures, (n) => Number.isInteger(n) && n >= 1, 'a whole number >= 1'),
     manualHoldMs: numberSetting(env, 'MANUAL_HOLD_SEC', d.manualHoldMs / 1000, (n) => n >= 0, 'a number >= 0') * 1000,
     settleMs: d.settleMs,
+    cooldownMs: numberSetting(env, 'SKILL_COOLDOWN_SEC', d.cooldownMs / 1000, (n) => n >= 0, 'a number >= 0') * 1000,
+    minFallbackProbability: numberSetting(
+      env, 'FALLBACK_MIN_PROBABILITY', d.minFallbackProbability, (n) => n >= 0 && n <= 1, 'a number from 0 to 1',
+    ),
+    reaskMs: numberSetting(env, 'REASK_SEC', d.reaskMs / 1000, (n) => n >= 0.5, 'a number >= 0.5') * 1000,
+    waitReaskMs: numberSetting(env, 'WAIT_REASK_SEC', d.waitReaskMs / 1000, (n) => n >= 0.5, 'a number >= 0.5') * 1000,
   };
   const logFile = env.DECISIONS_LOG?.trim()
     ? path.resolve(bridgeDir, env.DECISIONS_LOG.trim())

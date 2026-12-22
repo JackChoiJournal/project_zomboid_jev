@@ -1,37 +1,87 @@
 // Whether to act on what Jev chose (plan: "主迴圈" step 4). Pure, so the rule is easy to test.
-//   - the current skill is done or failed      -> take Jev's choice;
-//   - Jev chose flee                           -> always, at once;
-//   - the current skill is still running       -> switch only to a different skill, and only when
-//                                                 Jev's confidence is at least the threshold;
+//   - Jev chose a skill that is cooling down (it failed at once a moment ago: eat when too full,
+//     loot with no container, fight with no weapon) -> sending it again fails again, so take Jev's
+//     most likely skill that is not cooling and has at least minFallbackProbability; if there is
+//     none, the target is wait (M5: this ends the eat <-> loot back-and-forth);
+//   - Jev chose a skill that has nothing to work on (flee or fight with no zombie within 20 tiles,
+//     loot with no unsearched container, eat with nothing to eat or drink) -> the same stand-in
+//     rule. M5's first real run fled from nobody once eat was cooling;
+//   - the current skill is done or failed      -> take the target;
 //   - the current skill is wait (it never ends by itself, and the mod starts in it) -> treated as
-//     idle: take Jev's choice;
-//   - Jev chose the skill that just failed at once (eat with nothing edible, fight with no weapon)
-//     -> sending it again fails again and the survivor stands still, so take Jev's next most likely
-//     skill instead.
-import { JEV_SKILLS, type JevSkill } from './jev.js';
+//     idle: take the target;
+//   - the target is flee                       -> always, at once;
+//   - the current skill is still running       -> switch only to a different skill, and only when
+//                                                 Jev's confidence in it is at least the threshold;
+//                                                 a running skill is never stopped for wait.
+import type { Skill } from './action.js';
+import { JEV_SKILLS, type JevAnswer, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
 
 export type Decision =
-  | { act: true; skill: JevSkill; reason: 'idle' | 'flee' | 'switch' | 'failed-at-once' }
-  | { act: false; reason: 'same' | 'low-confidence' };
+  | { act: true; skill: Skill; reason: 'idle' | 'flee' | 'switch' | 'cooldown' | 'unusable' }
+  | { act: false; reason: 'same' | 'low-confidence' | 'cooldown' | 'unusable' };
 
 /** A skill that failed within this many seconds failed at once: sending it again would fail the same way. */
 export const FAILED_AT_ONCE_SEC = 2;
 
-export function decide(
-  current: GameState['skill'],
-  chosen: JevSkill,
-  confidence: number,
-  threshold: number,
-  probabilities?: Record<JevSkill, number>,
-): Decision {
-  if (current.status === 'failed' && current.name === chosen && current.elapsedSec < FAILED_AT_ONCE_SEC && probabilities) {
-    const next = JEV_SKILLS.filter((s) => s !== chosen).sort((a, b) => probabilities[b] - probabilities[a])[0];
-    if (next) return { act: true, skill: next, reason: 'failed-at-once' };
+export interface DecideInput {
+  current: GameState['skill'];
+  answer: Pick<JevAnswer, 'choice' | 'confidence' | 'probabilities'>;
+  /** Least confidence to switch away from a running skill. */
+  threshold: number;
+  /** Skills that failed at once recently and must not be sent now. */
+  cooling?: ReadonlySet<JevSkill>;
+  /** Least probability for a stand-in when Jev's choice is cooling; below it the target is wait. */
+  minFallbackProbability?: number;
+  /** Skills with nothing to work on now (unusableSkills); treated like cooling ones. */
+  unusable?: ReadonlySet<JevSkill>;
+}
+
+/** Skills that have nothing to work on in this state: sending them would end or fail at once. */
+export function unusableSkills(s: GameState): Set<JevSkill> {
+  const out = new Set<JevSkill>();
+  if (s.threats.countWithin20 === 0) {
+    out.add('flee');
+    out.add('fight');
   }
-  if (current.status !== 'running' || current.name === 'wait') return { act: true, skill: chosen, reason: 'idle' };
-  if (current.name === chosen) return { act: false, reason: 'same' };
-  if (chosen === 'flee') return { act: true, skill: chosen, reason: 'flee' };
-  if (confidence >= threshold) return { act: true, skill: chosen, reason: 'switch' };
+  if (s.world.unlootedContainersNearby === 0) out.add('loot');
+  if (s.inventory.food + s.inventory.drinks === 0) out.add('eat');
+  return out;
+}
+
+/** Jev's most likely skill that is not cooling and is at least minProbability, or null. */
+export function fallbackSkill(
+  probabilities: Record<JevSkill, number>,
+  cooling: ReadonlySet<JevSkill>,
+  minProbability: number,
+): JevSkill | null {
+  const ok = JEV_SKILLS.filter((s) => !cooling.has(s) && probabilities[s] >= minProbability);
+  return ok.sort((a, b) => probabilities[b] - probabilities[a])[0] ?? null;
+}
+
+export function decide({
+  current,
+  answer,
+  threshold,
+  cooling = new Set(),
+  minFallbackProbability = 0.2,
+  unusable = new Set(),
+}: DecideInput): Decision {
+  let target: Skill = answer.choice;
+  let confidence = answer.confidence;
+  const why = cooling.has(answer.choice) ? 'cooldown' : unusable.has(answer.choice) ? 'unusable' : null;
+  if (why) {
+    const blocked = new Set([...cooling, ...unusable]);
+    const alt = fallbackSkill(answer.probabilities, blocked, minFallbackProbability);
+    target = alt ?? 'wait';
+    confidence = alt ? answer.probabilities[alt] : 0;
+  }
+
+  const idle = current.status !== 'running' || current.name === 'wait';
+  if (current.status === 'running' && current.name === target) return { act: false, reason: why ?? 'same' };
+  if (idle) return { act: true, skill: target, reason: why ?? 'idle' };
+  if (target === 'wait') return { act: false, reason: why ?? 'same' };
+  if (target === 'flee') return { act: true, skill: 'flee', reason: 'flee' };
+  if (confidence >= threshold) return { act: true, skill: target, reason: why ?? 'switch' };
   return { act: false, reason: 'low-confidence' };
 }

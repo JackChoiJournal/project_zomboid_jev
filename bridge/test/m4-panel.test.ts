@@ -48,7 +48,7 @@ describe('PanelModel', () => {
   it('starts empty with nothing made up', () => {
     const s = new PanelModel({ model: 'jev-latest', now: () => Date.parse(T) }).snapshot();
     expect(s).toEqual({
-      updatedAt: T, model: 'jev-latest', goal: null, skill: null, status: null, jev: null,
+      updatedAt: T, model: 'jev-latest', goal: null, skill: null, stateAt: null, world: null, status: null, jev: null,
       latencyMs: null, calls: 0, failedCalls: 0, inputTokens: 0, costUsd: 0, recent: [],
     });
   });
@@ -59,6 +59,14 @@ describe('PanelModel', () => {
     const s = m.snapshot();
     expect(s.skill).toEqual({ name: 'loot', status: 'running', elapsedSec: 12 });
     expect(s.status).toEqual({ health: 0.5, hunger: 0.35, thirst: 0.18, zombies: 3, nearest: 3.2 });
+  });
+
+  it('a state says when the game last sent one and the in-game hour (night is dark on screen)', () => {
+    const m = new PanelModel({ now: () => Date.parse(T) });
+    const st = fakeState(7, {});
+    st.world = { ...st.world, hour: 0, isNight: true };
+    m.onState(st);
+    expect(m.snapshot()).toMatchObject({ stateAt: T, world: { hour: 0, isNight: true } });
   });
 
   it('a decision fills the bars, danger and latency from the latest answer', () => {
@@ -166,6 +174,7 @@ describe('Panel server', () => {
     for (const id of ['skill', 'probs', 'danger', 'status', 'recent', 'stats']) expect(html).toContain(`id="${id}"`);
     expect(html).toMatch(/html, body \{ background: transparent/);
     expect(html).not.toMatch(/<script[^>]+src=/); // no framework, no outside scripts
+    expect(html).toContain('等遊戲中'); // says it is waiting for the game instead of a blank page
   });
 
   it('listens on 127.0.0.1 only', async () => {
@@ -243,7 +252,7 @@ describe('Autopilot with a panel', () => {
       client: { ask: async () => answer },
       actionFile: path.join(dir, 'JevPlays', 'action.txt'),
       logFile,
-      settings: { ...DEFAULT_SETTINGS },
+      settings: { ...DEFAULT_SETTINGS, reaskMs: 500 },
       now: () => clock,
       print: (l) => lines.push(l),
       onRecord: (r) => {

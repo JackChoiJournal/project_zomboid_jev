@@ -86,42 +86,71 @@ describe('describeState', () => {
 describe('decide (the switch rule)', () => {
   const T = 0.6;
   const running = (name: GameState['skill']['name']) => ({ name, status: 'running' as const, elapsedSec: 3 });
+  const ans = (choice: JevSkill, confidence: number, probabilities?: Record<JevSkill, number>) => ({
+    choice,
+    confidence,
+    probabilities: probabilities ?? answer(choice, confidence).probabilities,
+  });
+  const d = (current: GameState['skill'], a: ReturnType<typeof ans>, threshold = T, cooling: JevSkill[] = []) =>
+    decide({ current, answer: a, threshold, cooling: new Set(cooling) });
 
   it('takes Jev`s choice when the skill is done or failed, whatever the confidence', () => {
-    expect(decide({ name: 'loot', status: 'done', elapsedSec: 5 }, 'eat', 0.3, T)).toEqual({ act: true, skill: 'eat', reason: 'idle' });
-    expect(decide({ name: 'fight', status: 'failed', elapsedSec: 20 }, 'fight', 0.3, T)).toEqual({
-      act: true,
-      skill: 'fight',
-      reason: 'idle',
-    });
-  });
-
-  it('takes Jev`s next most likely skill when the one it chose just failed at once', () => {
-    const probs = { flee: 0.01, fight: 0.01, loot: 0.4, eat: 0.58 };
-    expect(decide({ name: 'eat', status: 'failed', elapsedSec: 0 }, 'eat', 0.58, T, probs)).toEqual({
-      act: true,
-      skill: 'loot',
-      reason: 'failed-at-once',
-    });
-    // a different skill after the failure, or one that failed after running a while, goes as chosen
-    expect(decide({ name: 'eat', status: 'failed', elapsedSec: 0 }, 'loot', 0.4, T, probs)).toEqual({ act: true, skill: 'loot', reason: 'idle' });
-    expect(decide({ name: 'fight', status: 'failed', elapsedSec: 20 }, 'fight', 0.6, T, probs)).toEqual({ act: true, skill: 'fight', reason: 'idle' });
+    expect(d({ name: 'loot', status: 'done', elapsedSec: 5 }, ans('eat', 0.3))).toEqual({ act: true, skill: 'eat', reason: 'idle' });
+    expect(d({ name: 'fight', status: 'failed', elapsedSec: 20 }, ans('fight', 0.3))).toEqual({ act: true, skill: 'fight', reason: 'idle' });
   });
 
   it('treats a running wait as idle', () => {
-    expect(decide(running('wait'), 'loot', 0.2, T)).toEqual({ act: true, skill: 'loot', reason: 'idle' });
+    expect(d(running('wait'), ans('loot', 0.2))).toEqual({ act: true, skill: 'loot', reason: 'idle' });
   });
 
   it('switches a running skill only to a different one at or above the threshold', () => {
-    expect(decide(running('loot'), 'loot', 0.99, T)).toEqual({ act: false, reason: 'same' });
-    expect(decide(running('loot'), 'fight', 0.59, T)).toEqual({ act: false, reason: 'low-confidence' });
-    expect(decide(running('loot'), 'fight', 0.6, T)).toEqual({ act: true, skill: 'fight', reason: 'switch' });
-    expect(decide(running('loot'), 'fight', 0.59, 0.5)).toEqual({ act: true, skill: 'fight', reason: 'switch' });
+    expect(d(running('loot'), ans('loot', 0.99))).toEqual({ act: false, reason: 'same' });
+    expect(d(running('loot'), ans('fight', 0.59))).toEqual({ act: false, reason: 'low-confidence' });
+    expect(d(running('loot'), ans('fight', 0.6))).toEqual({ act: true, skill: 'fight', reason: 'switch' });
+    expect(d(running('loot'), ans('fight', 0.59), 0.5)).toEqual({ act: true, skill: 'fight', reason: 'switch' });
   });
 
   it('always runs flee at once, even at low confidence', () => {
-    expect(decide(running('fight'), 'flee', 0.3, T)).toEqual({ act: true, skill: 'flee', reason: 'flee' });
-    expect(decide(running('flee'), 'flee', 0.3, T)).toEqual({ act: false, reason: 'same' });
+    expect(d(running('fight'), ans('flee', 0.3))).toEqual({ act: true, skill: 'flee', reason: 'flee' });
+    expect(d(running('flee'), ans('flee', 0.3))).toEqual({ act: false, reason: 'same' });
+  });
+
+  it('M5: a cooling choice goes to Jev`s next likely skill that is not cooling', () => {
+    const probs = { flee: 0.01, fight: 0.01, loot: 0.4, eat: 0.58 };
+    expect(d({ name: 'eat', status: 'failed', elapsedSec: 0 }, ans('eat', 0.58, probs), T, ['eat'])).toEqual({
+      act: true,
+      skill: 'loot',
+      reason: 'cooldown',
+    });
+  });
+
+  it('M5: the eat <-> loot swap ends in wait when every likely skill is cooling', () => {
+    // the log of tsk_37: eat .94, loot .04, both failing at once
+    const probs = { flee: 0.01, fight: 0.01, loot: 0.04, eat: 0.94 };
+    expect(d({ name: 'loot', status: 'failed', elapsedSec: 0 }, ans('eat', 0.94, probs), T, ['eat', 'loot'])).toEqual({
+      act: true,
+      skill: 'wait',
+      reason: 'cooldown',
+    });
+    // only eat cooling: loot at .04 and flee at .01 are too unlikely to stand in -> wait, not flee
+    expect(d({ name: 'eat', status: 'failed', elapsedSec: 0 }, ans('eat', 0.94, probs), T, ['eat'])).toEqual({
+      act: true,
+      skill: 'wait',
+      reason: 'cooldown',
+    });
+    // already waiting: nothing to send
+    expect(d(running('wait'), ans('eat', 0.94, probs), T, ['eat', 'loot'])).toEqual({ act: false, reason: 'cooldown' });
+    // a running skill is not stopped for wait
+    expect(d(running('fight'), ans('eat', 0.94, probs), T, ['eat'])).toEqual({ act: false, reason: 'cooldown' });
+  });
+
+  it('M5: a cooling flee stands in with fight when Jev finds fight likely enough', () => {
+    const probs = { flee: 0.65, fight: 0.3, loot: 0.02, eat: 0.03 };
+    expect(d({ name: 'flee', status: 'failed', elapsedSec: 0 }, ans('flee', 0.65, probs), T, ['flee'])).toEqual({
+      act: true,
+      skill: 'fight',
+      reason: 'cooldown',
+    });
   });
 });
 
@@ -268,7 +297,8 @@ describe('Autopilot', () => {
 
   it('keeps a running skill unless Jev picks another at the threshold; flee always', async () => {
     let next = answer('fight', 0.5);
-    const ap = await started(fakeClient(() => next), { threshold: 0.6 });
+    // reaskMs short: this is about the switch rule, not about how often to ask (M5 tests below)
+    const ap = await started(fakeClient(() => next), { threshold: 0.6, reaskMs: 500 });
     const loot = { name: 'loot', status: 'running', elapsedSec: 2 } as const;
 
     await ap.onState(makeState(2, { skill: loot }));
@@ -400,7 +430,8 @@ describe('Autopilot', () => {
     clock += 1000;
     expect(await ap.onState(makeState(3))).toBe('settling'); // still wait/running: the mod has not read it
     clock += 1000;
-    expect(await ap.onState(makeState(4, { skill: { name: 'fight', status: 'running', elapsedSec: 0 } }))).toBe('asked');
+    // took it: fight running is what Jev was last told, so nothing to ask (M5)
+    expect(await ap.onState(makeState(4, { skill: { name: 'fight', status: 'running', elapsedSec: 0 } }))).toBe('steady');
     clock += 1000;
     await ap.onState(makeState(5, { skill: { name: 'loot', status: 'running', elapsedSec: 0 } })); // writes fight
     clock += 1000;

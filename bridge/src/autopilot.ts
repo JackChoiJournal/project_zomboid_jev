@@ -12,12 +12,19 @@
 //   - after writing a command, the loop waits up to settleMs for state.json to show the mod took
 //     it, so a state from before the command is not judged as if the command had been ignored;
 //   - every answer (and every failure) is one line in decisions.jsonl and one line on the terminal.
+// M5 (tuning):
+//   - a skill that fails at once (within FAILED_AT_ONCE_SEC) cools down for cooldownMs: Jev is told,
+//     and decide() sends a stand-in or wait instead of it (no more eat <-> loot back-and-forth);
+//   - while a skill runs, Jev is asked again only when the state changed clearly (change.ts) or
+//     reaskMs has passed (waitReaskMs while the skill is wait). Zombies closing in is a clear
+//     change, so flee is still asked about and sent at once.
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { nextSeq, parseAction, writeActionFile, type ActionCommand, type Skill } from './action.js';
-import { decide, type Decision } from './decide.js';
+import { clearChange } from './change.js';
+import { decide, FAILED_AT_ONCE_SEC, unusableSkills, type Decision } from './decide.js';
 import { describeState, stateSummary } from './describe.js';
-import { JEV_SKILLS, type JevAnswer, type JevClient } from './jev.js';
+import { isJevSkill, JEV_SKILLS, type JevAnswer, type JevClient, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
 
 export interface AutopilotSettings {
@@ -29,6 +36,14 @@ export interface AutopilotSettings {
   maxFailures: number;
   manualHoldMs: number;
   settleMs: number;
+  /** M5: how long a skill that failed at once is not sent (SKILL_COOLDOWN_SEC). */
+  cooldownMs: number;
+  /** M5: least probability for a stand-in when Jev picks a cooling skill (FALLBACK_MIN_PROBABILITY). */
+  minFallbackProbability: number;
+  /** M5: while a skill runs and nothing changes much, ask again after this long (REASK_SEC). */
+  reaskMs: number;
+  /** M5: the same while the skill is wait (WAIT_REASK_SEC). */
+  waitReaskMs: number;
 }
 
 export const DEFAULT_SETTINGS: AutopilotSettings = {
@@ -39,6 +54,10 @@ export const DEFAULT_SETTINGS: AutopilotSettings = {
   maxFailures: 5,
   manualHoldMs: 30000,
   settleMs: 2500,
+  cooldownMs: 30000,
+  minFallbackProbability: 0.2,
+  reaskMs: 5000,
+  waitReaskMs: 10000,
 };
 
 export interface AutopilotDeps {
@@ -68,7 +87,7 @@ export interface DecisionRecord {
 }
 
 /** Why a state was not asked about; returned for tests and the occasional notice. */
-export type SkipReason = 'first-state' | 'busy' | 'rate' | 'scenario' | 'manual' | 'settling';
+export type SkipReason = 'first-state' | 'busy' | 'rate' | 'scenario' | 'manual' | 'settling' | 'steady';
 
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const p2 = (v: number) => v.toFixed(2).replace(/^0/, '');
@@ -105,6 +124,12 @@ export class Autopilot {
   private pending: { skill: Skill; at: number } | null = null;
   private lastSkip: SkipReason | null = null;
   private timer: NodeJS.Timeout | null = null;
+  /** M5: the state Jev last answered about (its skill set to what was sent, if anything was). */
+  private lastAsked: GameState | null = null;
+  /** M5: skill -> time its cooldown ends. */
+  private readonly coolUntil = new Map<JevSkill, number>();
+  /** M5: flee commands sent in a row while zombies stayed within 20 tiles. */
+  private fleesInARow = 0;
   /** Calls made to Jev in this run, for the summary line. */
   calls = 0;
 
@@ -147,6 +172,8 @@ export class Autopilot {
     if (this.stale) this.print('[jev] state.json is changing again: asking Jev');
     this.stale = false;
     this.lastStateAt = now;
+    this.noteFailure(state, now);
+    if (state.threats.countWithin20 === 0) this.fleesInARow = 0;
 
     if (this.inFlight) return 'busy';
     let result: SkipReason | 'asked' = 'busy';
@@ -168,6 +195,21 @@ export class Autopilot {
     });
     await this.inFlight;
     return result;
+  }
+
+  /** A skill that failed at once starts cooling (once per failure: an active cooldown is not extended). */
+  private noteFailure(state: GameState, now: number): void {
+    const { name, status, elapsedSec } = state.skill;
+    if (status !== 'failed' || elapsedSec >= FAILED_AT_ONCE_SEC || !isJevSkill(name)) return;
+    if ((this.coolUntil.get(name) ?? 0) > now) return;
+    this.coolUntil.set(name, now + this.deps.settings.cooldownMs);
+  }
+
+  /** The skills cooling now, with the seconds left. */
+  cooling(now = this.now()): Map<JevSkill, number> {
+    const out = new Map<JevSkill, number>();
+    for (const [skill, until] of this.coolUntil) if (until > now) out.set(skill, Math.ceil((until - now) / 1000));
+    return out;
   }
 
   private noteSkip(skip: SkipReason): void {
@@ -195,6 +237,10 @@ export class Autopilot {
       const took = state.skill.name === this.pending.skill && state.skill.status === 'running';
       if (!took && now - this.pending.at < this.deps.settings.settleMs) return 'settling';
       this.pending = null;
+    }
+    if (state.skill.status === 'running' && this.lastAsked && this.lastAskAt !== null) {
+      const reask = state.skill.name === 'wait' ? this.deps.settings.waitReaskMs : this.deps.settings.reaskMs;
+      if (now - this.lastAskAt < reask && !clearChange(this.lastAsked, state)) return 'steady';
     }
     return null;
   }
@@ -224,7 +270,8 @@ export class Autopilot {
   }
 
   private async ask(state: GameState): Promise<void> {
-    const description = describeState(state);
+    const cooling = this.cooling();
+    const description = describeState(state, { cooling, fleesInARow: this.fleesInARow });
     const started = this.now();
     const controller = new AbortController();
     const timer = setTimeout(
@@ -250,10 +297,22 @@ export class Autopilot {
 
     if (answer) {
       this.failures = 0;
-      const decision = decide(state.skill, answer.choice, answer.confidence, this.deps.settings.threshold, answer.probabilities);
+      const decision = decide({
+        current: state.skill,
+        answer,
+        threshold: this.deps.settings.threshold,
+        cooling: new Set(cooling.keys()),
+        minFallbackProbability: this.deps.settings.minFallbackProbability,
+        unusable: unusableSkills(state),
+      });
+      this.lastAsked = state;
       const action = decision.act
         ? await this.write(decision.skill, { confidence: answer.confidence.toFixed(2), source: 'jev' })
         : null;
+      if (action) {
+        this.lastAsked = { ...state, skill: { name: action.skill, status: 'running', elapsedSec: 0 } };
+        this.fleesInARow = action.skill === 'flee' && state.threats.countWithin20 > 0 ? this.fleesInARow + 1 : 0;
+      }
       await this.record({ kind: 'decision', state, description, jev: answer, error: null, decision, action, latencyMs });
       return;
     }
