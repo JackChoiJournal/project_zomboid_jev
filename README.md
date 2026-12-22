@@ -182,6 +182,7 @@ state 的 `skill` 欄位會回報目前技能的 `name`、`status`（`running`�
 4. 決定要不要下新指令（`src/decide.ts`）：
    - 目前技能 `done` 或 `failed` → 採用 Jev 的選擇（同一個技能也會重下一次）；
    - **冷卻（M5）**：一開始就 `failed` 的技能（2 秒內，例如太飽吃不下、附近沒有容器、沒有武器）冷卻 `SKILL_COOLDOWN_SEC`（30）秒。Jev 選到冷卻中的技能 → 改下 Jev 機率最高、沒在冷卻、機率 ≥ `FALLBACK_MIN_PROBABILITY`（0.2）的技能；一個都沒有就下 `wait`。正在跑的技能不會為了 `wait` 被停掉；
+   - **用不上的技能（M5）**：Jev 選的技能現在沒東西可做（20 格內沒殭屍卻選 `flee`／`fight`、附近沒容器卻選 `loot`、身上沒吃沒喝卻選 `eat`）→ 跟冷卻一樣改下替代技能或 `wait`，原因記 `unusable`；
    - 目前是 `wait`（mod 一開始就是 `wait`，它不會自己結束）→ 當作閒著，採用 Jev 的選擇；
    - Jev 選 `flee` → 一律立刻執行；
    - 目前技能還在跑 → 只有 Jev 選了**不同**的技能、而且 confidence ≥ `SWITCH_CONFIDENCE`（預設 0.6）才換；
@@ -199,7 +200,7 @@ Jev 回傳的 `confidence` 是它另外報的一個數字，不等於選中那�
 [jev] #813 hp 30% zeds 14 (2.4) Baseball Bat 15% | flee .91 fight .04 loot .03 eat .02 | danger .70 | 188 ms | flee/running kept (same)
 ```
 
-最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）、`cooldown`（Jev 選的技能在冷卻，改下別的或 `wait`，或因此維持）。M5 以前的紀錄裡還有 `failed-at-once`（舊的「改下第二名」）。
+最後一段是做了什麼：`<原本技能>/<狀態> -> <新技能> (<原因>) seq <n>`，或 `kept (<原因>)`。原因：`idle`（原本的結束了或是 wait）、`flee`、`switch`（夠有把握）、`same`（跟現在一樣）、`low-confidence`（不夠有把握）、`cooldown`（Jev 選的技能在冷卻，改下別的或 `wait`，或因此維持）、`unusable`（Jev 選的技能現在用不上，同上）。M5 以前的紀錄裡還有 `failed-at-once`（舊的「改下第二名」）。
 
 `decisions.jsonl` 每行一個 JSON：
 

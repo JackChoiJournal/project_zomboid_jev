@@ -3,6 +3,9 @@
 //     loot with no container, fight with no weapon) -> sending it again fails again, so take Jev's
 //     most likely skill that is not cooling and has at least minFallbackProbability; if there is
 //     none, the target is wait (M5: this ends the eat <-> loot back-and-forth);
+//   - Jev chose a skill that has nothing to work on (flee or fight with no zombie within 20 tiles,
+//     loot with no unsearched container, eat with nothing to eat or drink) -> the same stand-in
+//     rule. M5's first real run fled from nobody once eat was cooling;
 //   - the current skill is done or failed      -> take the target;
 //   - the current skill is wait (it never ends by itself, and the mod starts in it) -> treated as
 //     idle: take the target;
@@ -15,8 +18,8 @@ import { JEV_SKILLS, type JevAnswer, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
 
 export type Decision =
-  | { act: true; skill: Skill; reason: 'idle' | 'flee' | 'switch' | 'cooldown' }
-  | { act: false; reason: 'same' | 'low-confidence' | 'cooldown' };
+  | { act: true; skill: Skill; reason: 'idle' | 'flee' | 'switch' | 'cooldown' | 'unusable' }
+  | { act: false; reason: 'same' | 'low-confidence' | 'cooldown' | 'unusable' };
 
 /** A skill that failed within this many seconds failed at once: sending it again would fail the same way. */
 export const FAILED_AT_ONCE_SEC = 2;
@@ -30,6 +33,20 @@ export interface DecideInput {
   cooling?: ReadonlySet<JevSkill>;
   /** Least probability for a stand-in when Jev's choice is cooling; below it the target is wait. */
   minFallbackProbability?: number;
+  /** Skills with nothing to work on now (unusableSkills); treated like cooling ones. */
+  unusable?: ReadonlySet<JevSkill>;
+}
+
+/** Skills that have nothing to work on in this state: sending them would end or fail at once. */
+export function unusableSkills(s: GameState): Set<JevSkill> {
+  const out = new Set<JevSkill>();
+  if (s.threats.countWithin20 === 0) {
+    out.add('flee');
+    out.add('fight');
+  }
+  if (s.world.unlootedContainersNearby === 0) out.add('loot');
+  if (s.inventory.food + s.inventory.drinks === 0) out.add('eat');
+  return out;
 }
 
 /** Jev's most likely skill that is not cooling and is at least minProbability, or null. */
@@ -42,21 +59,29 @@ export function fallbackSkill(
   return ok.sort((a, b) => probabilities[b] - probabilities[a])[0] ?? null;
 }
 
-export function decide({ current, answer, threshold, cooling = new Set(), minFallbackProbability = 0.2 }: DecideInput): Decision {
+export function decide({
+  current,
+  answer,
+  threshold,
+  cooling = new Set(),
+  minFallbackProbability = 0.2,
+  unusable = new Set(),
+}: DecideInput): Decision {
   let target: Skill = answer.choice;
   let confidence = answer.confidence;
-  const stoodIn = cooling.has(answer.choice);
-  if (stoodIn) {
-    const alt = fallbackSkill(answer.probabilities, cooling, minFallbackProbability);
+  const why = cooling.has(answer.choice) ? 'cooldown' : unusable.has(answer.choice) ? 'unusable' : null;
+  if (why) {
+    const blocked = new Set([...cooling, ...unusable]);
+    const alt = fallbackSkill(answer.probabilities, blocked, minFallbackProbability);
     target = alt ?? 'wait';
     confidence = alt ? answer.probabilities[alt] : 0;
   }
 
   const idle = current.status !== 'running' || current.name === 'wait';
-  if (current.status === 'running' && current.name === target) return { act: false, reason: stoodIn ? 'cooldown' : 'same' };
-  if (idle) return { act: true, skill: target, reason: stoodIn ? 'cooldown' : 'idle' };
-  if (target === 'wait') return { act: false, reason: 'cooldown' };
+  if (current.status === 'running' && current.name === target) return { act: false, reason: why ?? 'same' };
+  if (idle) return { act: true, skill: target, reason: why ?? 'idle' };
+  if (target === 'wait') return { act: false, reason: why ?? 'same' };
   if (target === 'flee') return { act: true, skill: 'flee', reason: 'flee' };
-  if (confidence >= threshold) return { act: true, skill: target, reason: stoodIn ? 'cooldown' : 'switch' };
+  if (confidence >= threshold) return { act: true, skill: target, reason: why ?? 'switch' };
   return { act: false, reason: 'low-confidence' };
 }

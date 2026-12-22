@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseAction } from '../src/action.js';
 import { Autopilot, DEFAULT_SETTINGS, type DecisionRecord } from '../src/autopilot.js';
 import { clearChange } from '../src/change.js';
+import { decide, unusableSkills } from '../src/decide.js';
 import { loadAutopilotConfig } from '../src/config.js';
 import { describeState, describeThreats } from '../src/describe.js';
 import { JEV_SKILLS, type JevAnswer, type JevSkill } from '../src/jev.js';
@@ -68,6 +69,30 @@ describe('clearChange', () => {
   it('sees a zombie coming 2 tiles closer inside one band', () => {
     const far = makeState(1, { skill: run('loot'), threats: zeds(2, 19.5) });
     expect(clearChange(far, makeState(2, { skill: run('loot'), threats: zeds(2, 17.5) }))).toBe('nearest zombie');
+  });
+});
+
+describe('unusable skills', () => {
+  it('flee and fight need a zombie, loot a container, eat something to eat or drink', () => {
+    expect([...unusableSkills(makeState(1))]).toEqual([]);
+    const empty = makeState(1, { threats: calm, inventory: { food: 0, drinks: 0 } });
+    expect([...unusableSkills(StateSchema.parse({ ...empty, world: { ...empty.world, unlootedContainersNearby: 0 } }))].sort()).toEqual(
+      ['eat', 'fight', 'flee', 'loot'],
+    );
+  });
+
+  it('a pick with nothing to work on goes to a usable stand-in, else wait (M5 run: fled from nobody)', () => {
+    const probs = { flee: 0.45, fight: 0.05, loot: 0.1, eat: 0.4 };
+    const a = { choice: 'flee' as const, confidence: 0.45, probabilities: probs };
+    const unusable = unusableSkills(makeState(1, { threats: calm }));
+    expect(decide({ current: run('wait', 10), answer: a, threshold: 0.6, unusable })).toEqual({ act: true, skill: 'eat', reason: 'unusable' });
+    // eat cooling as well: nothing usable is likely enough -> already waiting, nothing sent
+    expect(decide({ current: run('wait', 10), answer: a, threshold: 0.6, unusable, cooling: new Set(['eat']) })).toEqual({
+      act: false,
+      reason: 'unusable',
+    });
+    // with a zombie near, flee goes as chosen
+    expect(decide({ current: run('wait', 10), answer: a, threshold: 0.6, unusable: new Set() })).toEqual({ act: true, skill: 'flee', reason: 'idle' });
   });
 });
 

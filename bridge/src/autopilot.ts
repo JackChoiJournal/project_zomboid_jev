@@ -22,7 +22,7 @@ import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { nextSeq, parseAction, writeActionFile, type ActionCommand, type Skill } from './action.js';
 import { clearChange } from './change.js';
-import { decide, FAILED_AT_ONCE_SEC, type Decision } from './decide.js';
+import { decide, FAILED_AT_ONCE_SEC, unusableSkills, type Decision } from './decide.js';
 import { describeState, stateSummary } from './describe.js';
 import { isJevSkill, JEV_SKILLS, type JevAnswer, type JevClient, type JevSkill } from './jev.js';
 import type { GameState } from './state.js';
@@ -303,6 +303,7 @@ export class Autopilot {
         threshold: this.deps.settings.threshold,
         cooling: new Set(cooling.keys()),
         minFallbackProbability: this.deps.settings.minFallbackProbability,
+        unusable: unusableSkills(state),
       });
       this.lastAsked = state;
       const action = decision.act
